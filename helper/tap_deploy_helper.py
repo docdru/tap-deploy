@@ -53,6 +53,7 @@ MAX_LOG_BYTES = 512 * 1024
 MAX_LOG_LINES = 1000
 KEEP_UPDATES = 5            # updates whose database copies are kept
 KEEP_ROLLBACKS = 2
+KEEP_UNDONE = 3             # data replaced by an older copy when a change was undone
 CHANGES_PER_HOUR = {"restart": 10, "update": 5, "rollback": 3}
 # Compose files may only be the ones we check. A plain text search is enough: the files
 # are root's own, so this catches mistakes, not tricks.
@@ -386,7 +387,7 @@ class Helper:
         out = p.stdout[-limit:] if limit else p.stdout
         if check and p.returncode:
             err = p.stderr.decode(errors="replace").strip()[-600:]
-            if argv[1] == "compose" and "config" not in argv and not self.config_ok(cwd):
+            if argv[1] == "compose" and not self.config_ok(cwd):
                 # Compose quotes the bad line, which may hold a password.
                 raise Refused(f"Compose can't read the files in {cwd}. For the reason, run "
                               "there as root: docker compose config -q")
@@ -670,10 +671,10 @@ class Helper:
         return pins
 
     def up(self, app):
-        # Everything was stopped if there is something to copy, so start everything again.
-        services = app.services if app.backup else app.images
+        """Start all listed services, the same ones that a change stops. One `up` keeps their
+        order; `start` would run old containers on restored data."""
         self.compose(app, "up", "-d", "--no-build", "--no-deps", "--pull", "never",
-                     *services, timeout=300)
+                     *app.services, timeout=300)
 
     def wait_healthy(self, app, pins):
         deadline, good_since = time.monotonic() + app.health_timeout, None
@@ -691,16 +692,16 @@ class Helper:
 
     def unhealthy(self, app, pins):
         cs = self.containers(app)
-        for svc, ref in pins.items():
-            c = cs.get(svc)
+        for svc in app.services:
+            c, ref = cs.get(svc), pins.get(svc)
             if not c:
                 return f"{svc} has no container"
-            if c["Config"]["Image"] != ref:
+            if ref and c["Config"]["Image"] != ref:
                 return f"{svc} runs a different image"
             st = c["State"]
             if st["Status"] != "running":
                 return f"{svc} is {st['Status']}"
-            if c.get("RestartCount"):
+            if ref and c.get("RestartCount"):       # others may have old restarts to their name
                 return f"{svc} keeps restarting"
             health = (st.get("Health") or {}).get("Status", "healthy")
             if health != "healthy":
@@ -751,7 +752,8 @@ class Helper:
 
         def copies(folder):
             return sorted(p for p in folder.iterdir() if p.name[0] != ".")
-        for kind, keep in (("update", KEEP_UPDATES), ("rollback", KEEP_ROLLBACKS)):
+        for kind, keep in (("update", KEEP_UPDATES), ("rollback", KEEP_ROLLBACKS),
+                           ("undone", KEEP_UNDONE)):
             if not (root / kind).is_dir():
                 continue
             changes = []
@@ -884,6 +886,12 @@ class Helper:
         job.step(f"Going back to {old['version']}")
         self.compose(app, "stop", *app.services, timeout=180)
         if backup:
+            try:
+                kept = self.make_backup(
+                    app, "undone", f"{old['version'] or 'unknown'}-to-{plan['new']['version']}")
+                job.step(f"Kept the data as it was until now in {kept}")
+            except Refused as e:        # the failed version removed or replaced the file
+                job.step(f"No copy of the data as it was until now: {e}")
             self.restore_backup(app, Path(backup))
             plan["backup"] = None       # never restore it again over newer data
             self.save(app, state)
@@ -899,21 +907,27 @@ class Helper:
         job.step(f"{old['version']} is running again")
 
     def recover(self):
-        """After a crash or power cut: keep the new version if it had been started and is
-        healthy, so that no new data is lost. Otherwise bring the old one back."""
+        """After a crash or power cut: if the new version may have been in use, start it and
+        keep it if it is healthy, so that no new data is lost. Otherwise bring the old one back."""
+        for partial in (self.cfg.state_dir / "backups").glob("*/*/*/.partial-*"):
+            shutil.rmtree(partial, ignore_errors=True)
         for app in self.cfg.apps.values():
             if not app.updatable:
                 continue
-            state = self.load(app)
-            plan = state.get("pending")
-            if not plan:
-                continue
-            job = self.jobs[app.name] = Job("recovery", "tap-deploy", plan["new"]["version"])
-            job.step(f"The {plan['action']} to {plan['new']['version']} was interrupted")
+            job = Job("recovery", "tap-deploy")
             try:
+                state = self.load(app)
+                plan = state.get("pending")
+                if not plan:
+                    continue
+                self.jobs[app.name], job.version = job, plan["new"]["version"]
+                job.step(f"The {plan['action']} to {job.version} was interrupted")
                 try:
                     if plan["phase"] != "starting":
                         raise Refused("The new version was not in use yet")
+                    job.step(f"Starting {job.version}")
+                    self.pin(app, plan["new"]["pins"])
+                    self.up(app)
                     self.wait_healthy(app, plan["new"]["pins"])
                 except Refused as e:
                     job.step(str(e))
@@ -923,6 +937,7 @@ class Helper:
                 job.state = "done"
             except Exception as e:  # noqa: BLE001
                 LOG.exception("recovery of %s failed", app.name)
+                self.jobs[app.name] = job
                 job.step(str(e) if isinstance(e, Refused) else "internal error, see the journal")
                 job.state = "failed"
             finally:

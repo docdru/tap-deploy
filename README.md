@@ -30,7 +30,7 @@ Logs can contain private data. List only apps whose logs you want on your phone.
 ## Limits
 - One host, one admin group, stable versions only.
 - Database copies are for SQLite or other plain files. For a database server, leave `backup` out and dump it yourself.
-- Going back after a database change may not work; the copy from before each of the last five updates is in the state folder.
+- Going back after a database change may not work; the copy from before each of the last five updates is in the state folder (`backups`). When a change is undone, the data it replaces is kept there too.
 - Compose files with `include` or `extends`, and `COMPOSE_FILE` in `.env`, are refused: the helper checks that only root can change the files it uses.
 - tap-deploy writes `compose.override.yml` next to your compose file to pin the image. It takes precedence over the image in the compose file.
 

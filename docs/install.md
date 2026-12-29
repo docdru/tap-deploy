@@ -126,7 +126,7 @@ tap-deploy sends its own security headers, except `Strict-Transport-Security`. I
 Someone you remove from the admin group stays logged in until their session ends, at most 8 hours. To end all sessions at once: `docker restart tap-deploy`.
 
 ## After a crash or power cut
-If an update was cut off, the helper repairs it when it starts: a new version that runs well is kept, otherwise the old one comes back with its data. The page shows what it did. If that fails too, the app's page says so and "Go back" tries again.
+If an update was cut off, the helper repairs it when it starts: it starts the new version and keeps it if it runs well, otherwise the old one comes back with its data from before the update. The data that this replaces is kept first, and the page names the folder. The page shows what it did. If that fails too, the app's page says so and "Go back" tries again.
 
 ## Updating tap-deploy itself
 The web page can be listed as an app like any other (`workflow = "OWNER/tap-deploy/.github/workflows/release.yml"`, and `starting_version` for the first time). It disconnects for a moment while it replaces itself. The helper is only ever updated by hand, by repeating the first command of step 2 and `systemctl restart tap-deploy-helper`.

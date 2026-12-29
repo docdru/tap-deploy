@@ -259,6 +259,18 @@ def test_bad_env_line_stays_private(box, tmp_path, caplog):
     assert "hunter2" not in str(answer) + caplog.text
 
 
+def test_service_named_config_keeps_env_lines_private(box):
+    fake = box / "docker"
+    fake.write_text("#!/bin/sh\necho 'line 1: unexpected PASS=hunter2' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    f = config(box, update=False)
+    f.write_text(f.read_text().replace("[helper]", f'[helper]\ndocker = "{fake}"')
+                 .replace('["web"]', '["config"]'))
+    helper = h.Helper(h.Config(f))
+    for op in ("status", "logs"):
+        assert "hunter2" not in str(helper.handle({"op": op, "app": "notes"}))
+
+
 class Crash(BaseException):
     """The helper dies: nothing after this point runs."""
 
@@ -266,40 +278,48 @@ class Crash(BaseException):
 class Sim:
     """An app whose containers run whatever the pin file says; no Docker needed."""
 
-    def __init__(self, box, start="1.0.0"):
+    def __init__(self, box, services=("web",), backup=True):
         self.box, self.db = box, box / "app/data/app.db"
-        self.image, self.on, self.sick, self.crash = f"{IMAGE}:{start}", True, set(), None
+        self.services, self.backup = list(services), backup
+        self.image, self.on, self.sick, self.crash = f"{IMAGE}:1.0.0", set(services), set(), None
         self.helper = self.new_helper()
         self.db.write_text("data 1.0.0")
 
     def new_helper(self):
         helper = h.Helper(h.Config(config(self.box)))
         self.app = helper.cfg.apps["notes"]
-        self.app.health_timeout = 0.3
+        self.app.health_timeout, self.app.services = 0.3, self.services
+        self.app.backup = self.app.backup if self.backup else []
         helper.compose = self.compose
-        helper.containers = lambda app: {"web": {
-            "Image": "sha256:" + "a" * 64, "Config": {"Image": self.image}, "State": {
-                "Status": "running" if self.on else "exited"}}}
+        helper.containers = self.containers
         helper.running_pins = lambda app, cs: {"web": self.image}
         helper.wait_healthy = self.wait_healthy
         helper.run = lambda *a, **k: ""
         return helper
 
+    def containers(self, app):
+        return {s: {"Image": "sha256:" + "a" * 64,
+                    "Config": {"Image": self.image if s == "web" else "db:1"},
+                    "State": {"Status": "running" if s in self.on else "exited"}}
+                for s in self.services}
+
     def compose(self, app, verb, *args, **kw):
         if self.crash == verb:
             raise Crash
+        named = {a for a in args if a in self.services}
         if verb == "stop":
-            self.on = False
+            self.on -= named
         elif verb == "up":
-            self.on = True
+            self.on |= named
             text = (self.box / "app/compose.override.yml").read_text()
             self.image = text.split('image: "')[1].split('"')[0]
 
     def wait_healthy(self, app, pins):
         if self.crash == "wait":
             raise Crash
-        if not self.on or self.image != pins["web"] or self.version in self.sick:
-            raise h.Refused("not healthy")
+        why = "sick" if self.version in self.sick else self.helper.unhealthy(app, pins)
+        if why:
+            raise h.Refused(why)
 
     @property
     def version(self):
@@ -351,6 +371,64 @@ def test_crash_after_start_undoes_a_sick_version_with_its_data(sim):
     assert sim.helper.jobs["notes"].state == "done" and "pending" not in sim.state()
 
 
+@pytest.mark.parametrize("backup", [True, False])
+def test_undo_starts_every_service_again(box, backup):
+    sim = Sim(box, ("web", "database"), backup)
+    sim.sick = {"1.1.0"}
+    with pytest.raises(h.Refused, match="undone"):
+        sim.change("update", "1.1.0")
+    assert sim.on == {"web", "database"} and sim.version == "1.0.0"
+
+
+def test_recovery_starts_the_new_version_before_judging_it(sim):
+    sim.crash_at("wait", "update", "1.1.0")
+    sim.db.write_text("written by 1.1.0")
+    sim.on = set()                              # stopped while the helper was away
+    sim.helper.recover()
+    assert sim.version == "1.1.0" and sim.on and sim.db.read_text() == "written by 1.1.0"
+
+
+def test_recovery_completes_a_half_started_app(box):
+    sim = Sim(box, ("web", "worker"))
+    sim.crash_at("wait", "update", "1.1.0")
+    sim.on = {"web"}
+    assert "worker" in sim.helper.unhealthy(sim.app, {"web": sim.image})
+    sim.helper.recover()
+    assert sim.on == {"web", "worker"} and sim.version == "1.1.0"
+
+
+def test_undo_keeps_the_data_it_replaces(sim):
+    sim.crash_at("wait", "update", "1.1.0")
+    sim.db.write_text("written by 1.1.0")
+    sim.sick = {"1.1.0"}
+    sim.helper.recover()
+    kept = [p for p in (sim.box / "state/backups/notes/undone").rglob("0")]
+    assert [p.read_text() for p in kept] == ["written by 1.1.0"]
+    assert str(kept[0].parent) in " ".join(sim.helper.jobs["notes"].steps)
+
+
+def test_undo_works_if_the_new_version_removed_its_data(sim):
+    sim.crash_at("wait", "update", "1.1.0")
+    sim.db.unlink()
+    sim.sick = {"1.1.0"}
+    sim.helper.recover()
+    assert sim.version == "1.0.0" and sim.db.read_text() == "data 1.0.0"
+
+
+def test_damaged_state_does_not_stop_other_recoveries(box):
+    sim = Sim(box)
+    sim.crash_at("wait", "update", "1.1.0")
+    (box / "state/apps/broken.json").write_text("{")
+    other = h.App("broken", {"dir": str(box / "app"), "services": ["web"], "update": {
+        "workflow": "a/b/.github/workflows/r.yml", "images": {"web": IMAGE}}})
+    sim.helper.cfg.apps = {"broken": other} | sim.helper.cfg.apps
+    leftover = box / "state/backups/notes/update/1.0.0-to-1.1.0/.partial-x"
+    leftover.mkdir()
+    sim.helper.recover()
+    assert sim.version == "1.1.0" and "pending" not in sim.state() and not leftover.exists()
+    assert sim.helper.jobs["broken"].state == "failed"
+
+
 def test_crash_during_copy_starts_the_app_again(sim, monkeypatch):
     def die(*a):
         raise Crash
@@ -400,13 +478,13 @@ def test_copy_from_before_the_update_survives_switching(sim):
     assert "data 1.0.0" in texts and len(texts) <= 6
 
 
-def test_failed_updates_leave_no_copies(sim):
+def test_failed_updates_push_out_no_copies(sim):
     sim.change("update", "1.1.0")
     sim.sick = {"1.2.0"}
     for _ in range(6):
         with pytest.raises(h.Refused, match="undone"):
             sim.change("update", "1.2.0")
-    copies = list((sim.box / "state/backups/notes").rglob("0"))
+    copies = list((sim.box / "state/backups/notes/update").rglob("0"))
     assert [p.read_text() for p in copies] == ["data 1.0.0"] and sim.version == "1.1.0"
 
 
@@ -450,6 +528,6 @@ def test_health_address_accepts_a_redirect(helper, code, ok):
     threading.Thread(target=server.handle_request, daemon=True).start()
     app = helper.cfg.apps["notes"]
     app.health_url = f"http://127.0.0.1:{server.server_port}/"
-    helper.containers = lambda a: {}
+    helper.containers = lambda a: {"web": {"State": {"Status": "running"}}}
     assert (helper.unhealthy(app, {}) is None) is ok
     server.server_close()

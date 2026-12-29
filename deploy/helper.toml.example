@@ -7,7 +7,8 @@ state_dir = "/opt/tap-deploy/state"        # database copies go here: keep it on
 [apps.notes]
 title = "Notes"
 dir = "/opt/notes"                     # folder with the compose file
-services = ["notes"]                   # service names from the compose file
+services = ["notes"]                   # service names from the compose file; all of them must
+                                       # keep running, so leave out one-time jobs
 
 [apps.notes.update]
 workflow = "alice/notes/.github/workflows/release.yml"   # the only accepted signer
