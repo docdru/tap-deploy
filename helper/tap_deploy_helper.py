@@ -690,6 +690,18 @@ class Helper:
             time.sleep(1)
         raise Refused(f"the new version didn't start properly: {why}")
 
+    def check_others(self, app, cs):
+        """A service that a change doesn't replace, but that is broken already, would make both
+        the change and its undoing fail. So find out before anything is stopped."""
+        for svc in app.services:
+            if svc in app.images:
+                continue
+            st = cs[svc]["State"] if svc in cs else {"Status": "missing"}
+            health = (st.get("Health") or {}).get("Status", "healthy")
+            if st["Status"] != "running" or health != "healthy":
+                state = health if st["Status"] == "running" else st["Status"]
+                raise Refused(f"{svc} is {state}. Repair it on the server first. Nothing changed.")
+
     def unhealthy(self, app, pins):
         cs = self.containers(app)
         for svc in app.services:
@@ -797,6 +809,7 @@ class Helper:
         state, cs = self.load(app), self.containers(app)
         if state.get("pending"):
             raise Refused("the last change was interrupted; go back first. Nothing changed.")
+        self.check_others(app, cs)
         running = self.current(app, cs, state)
         if parse_version(running) is None:
             raise Refused("can't tell which version is running, so this could be an older one. "
@@ -832,6 +845,7 @@ class Helper:
         if not target:
             raise Refused("there is no earlier version to go back to")
         job.version = target["version"]
+        self.check_others(app, self.containers(app))
         for ref in target["pins"].values():
             if "@" in ref:      # verified when installed; the digest fixes the content
                 job.step("Making sure the image is there")

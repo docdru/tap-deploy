@@ -380,6 +380,20 @@ def test_undo_starts_every_service_again(box, backup):
     assert sim.on == {"web", "database"} and sim.version == "1.0.0"
 
 
+def test_change_is_refused_if_another_service_is_already_broken(box, monkeypatch):
+    sim = Sim(box, ("web", "database"))
+    sim.change("update", "1.1.0")
+    sim.on = {"web"}
+    stopped = []
+    monkeypatch.setattr(sim.helper, "compose", lambda *a, **k: stopped.append(a))
+    monkeypatch.setattr(sim.helper, "newest", lambda *a, **k: "1.2.0")
+    with pytest.raises(h.Refused, match="database is exited.*Nothing changed"):
+        sim.helper.update(sim.app, "1.2.0", h.Job("update", "alice"))
+    with pytest.raises(h.Refused, match="database is exited.*Nothing changed"):
+        sim.helper.rollback(sim.app, h.Job("rollback", "alice"))
+    assert not stopped and "pending" not in sim.state()
+
+
 def test_recovery_starts_the_new_version_before_judging_it(sim):
     sim.crash_at("wait", "update", "1.1.0")
     sim.db.write_text("written by 1.1.0")
