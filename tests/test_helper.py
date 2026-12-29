@@ -720,3 +720,31 @@ def test_the_helper_itself_is_never_changed(helper):
             {"previous": {"version": "1.0.0", "pins": {}}}))
         with pytest.raises(h.Refused, match="can't change itself"):
             change(helper.cfg.apps["notes"], h.Job("x", "alice"))
+
+
+def test_many_requests_leave_room_for_a_running_change(helper, monkeypatch):
+    monkeypatch.setattr(h, "READER_WAIT", 0.2)
+    go, now, most = threading.Event(), [], []
+
+    def busy(*a, **k):
+        now.append(1)
+        most.append(len(now))
+        go.wait(5)
+        now.pop()
+        return ""
+    helper.compose = busy
+    answers = []
+    asking = [threading.Thread(target=lambda op=op: answers.append(
+        helper.handle({"op": op, "app": "notes"}))) for op in ["logs", "status"] * 8]
+    for t in asking:
+        t.start()
+    done = threading.Event()
+    helper.start(helper.cfg.apps["notes"], h.Job("update", "alice"), done.set)
+    assert done.wait(2)                             # a change doesn't queue behind them
+    time.sleep(0.4)
+    go.set()
+    for t in asking:
+        t.join()
+    assert max(most) == h.READERS
+    assert sum(not a["ok"] for a in answers) == len(asking) - h.READERS
+    assert helper.handle({"op": "logs", "app": "notes"})["ok"]

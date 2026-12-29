@@ -35,6 +35,27 @@ print(s.makefile().readline())
 """
 
 
+FLOOD = """
+import socket, threading, time
+end, count = time.time() + 30, []
+def ask():
+    while time.time() < end:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(60)
+            s.connect("/run/tap-deploy/helper.sock")
+            s.sendall(b'{\\"op\\": \\"logs\\", \\"app\\": \\"demo\\", \\"lines\\": 1000}\\n')
+            if b'"ok": true' in s.makefile("rb").readline()[:20]:
+                count.append(1)
+        except OSError:
+            time.sleep(0.1)
+all = [threading.Thread(target=ask) for _ in range(15)]
+[t.start() for t in all]
+[t.join() for t in all]
+print(len(count))
+"""
+
+
 def ask(**req):
     end = time.time() + 60
     while True:
@@ -135,6 +156,15 @@ health_url = "http://127.0.0.1:{PORT}/readyz"
     assert (APP / "data/app.db").read_text() == "original"
     assert "podinfo" in ask(op="logs", app="demo")["text"]
 
+    print("the page asks for logs all the time while an update runs")
+    flood = subprocess.Popen(["docker", "exec", "tap-deploy", "python", "-c", FLOOD],
+                             stdout=subprocess.PIPE, text=True)
+    assert ask(op="update", app="demo", version=new, user="ci")["ok"]
+    assert finished()["version"] == new
+    count = int(flood.communicate(timeout=120)[0])
+    print("log requests answered:", count)
+    assert count > 15
+
     print("the page can't reach Docker or the helper's files")
     for path in ("/var/run/docker.sock", "/opt"):
         assert subprocess.run(["docker", "exec", "tap-deploy", "ls", path],
@@ -146,7 +176,7 @@ health_url = "http://127.0.0.1:{PORT}/readyz"
     assert not (base / "state").exists()
     (base / "away").rename(base / "state")
     sh("docker", "compose", "up", "-d", cwd=base)
-    assert status()["version"] == OLD
+    assert status()["version"] == new
     print("all good")
 
 

@@ -82,7 +82,7 @@ nano config/client.secret
 docker compose up -d
 docker compose ps
 ```
-- **Apps outside `/opt`:** add their folder to the helper's `volumes`, with the same path on both sides.
+- **Apps outside `/opt`:** add their folder to the helper's `volumes`, with the same path on both sides. Every folder above it must belong to root and be writable only by root. The helper can't see those folders from its container, so check them yourself with `namei -l /path/to/app`. Home folders are not suitable: whoever owns one can swap the app inside it.
 - **Encrypted disk:** if `/opt` is unlocked by hand after a reboot, neither container starts before that. Run `docker compose -f /opt/tap-deploy/compose.yml up -d` after unlocking.
 
 ## 5. nginx
@@ -119,6 +119,8 @@ Someone you remove from the admin group stays logged in until their session ends
 
 ## After a crash or power cut
 If an update was cut off, the helper repairs it when it starts: it starts the new version and keeps it if it runs well, otherwise the old one comes back with its data from before the update. The data that this replaces is kept first, and the page names the folder. The page shows what it did. If that fails too, the app's page says so and "Go back" tries again.
+
+A restart of Docker or of the server also stops the helper. An update that is running at that moment is repaired the same way at the next start.
 
 ## Updating tap-deploy itself
 - **Helper:** only on the server, never from the page. Set `OWNER` and `VERSION`, repeat step 2 in `/opt/tap-deploy`, then `docker compose up -d helper`. A running update is finished first.

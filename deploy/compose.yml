@@ -26,13 +26,14 @@ services:
     container_name: 'tap-deploy-helper'
     image: 'ghcr.io/OWNER/tap-deploy-helper@sha256:HELPER_DIGEST'
     restart: 'unless-stopped'
+    init: true
     stop_grace_period: '20m'            # let a running update finish
     read_only: true
     cap_drop: ['ALL']
     cap_add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER']      # to copy and restore database files
     security_opt: ['no-new-privileges:true']
-    mem_limit: '1g'
-    pids_limit: 200
+    mem_limit: '2g'                     # generous, so that an update never runs out
+    pids_limit: 1000
     network_mode: 'host'                # health_url is on the server's own 127.0.0.1
     tmpfs: ['/tmp:mode=1777,size=256m']
     volumes:
