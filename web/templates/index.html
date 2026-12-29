@@ -5,7 +5,7 @@
 {% for a in apps %}
 <li><a href="{{ url_for('detail', name=a.name) }}">
 <strong>{{ a.title }}</strong> {{ state(a) }}
-<span class="sub">{{ a.version or "unknown version" }}{% if a.update_available %} · <b>{{ a.latest }} available</b>{% endif %}</span>
+<span class="sub">{{ a.version or "unknown version" }}{% if a.update_available or a.newer_out %} · <b>{{ a.latest }} available</b>{% endif %}</span>
 </a></li>
 {% endfor %}
 </ul>

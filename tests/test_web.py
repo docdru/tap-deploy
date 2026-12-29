@@ -39,7 +39,7 @@ class IdP:
 
 class FakeHelper:
     def __init__(self):
-        self.calls = []
+        self.calls, self.more = [], {}
 
     def __call__(self, **req):
         self.calls.append(req)
@@ -53,7 +53,7 @@ class FakeHelper:
                 "version": "1.0.0", "latest": "1.1.0", "checked": 1.0, "job": None,
                 "repo": "alice/notes", "release_tag": "v1.1.0", "update_available": True,
                 "previous": "0.9.0", "interrupted": False,
-                "version_unknown": False}]}
+                "version_unknown": False} | self.more]}
         if req["op"] == "logs":
             return {"text": "one\n\x1b[31m<script>alert(1)</script>\n"}
         return {"started": True}
@@ -279,3 +279,16 @@ def test_links_from_the_config():
 def test_bad_links_stop_the_start(link):
     with pytest.raises(SystemExit):
         with_links([link])
+
+
+def test_hint_for_an_app_that_is_not_updated_from_here(env):
+    c, idp, helper, _ = env
+    helper.more = {"updatable": False, "watched": True, "newer_out": True, "previous": None,
+                   "update_available": False, "repo": None, "release_tag": None,
+                   "notes": "https://example.org/notes"}
+    login(c, idp, fresh=True)
+    assert "1.1.0 available" in c.get("/", **HOST).text
+    text = c.get("/apps/notes", **HOST).text
+    assert "1.1.0 is available" in text and 'href="https://example.org/notes"' in text
+    assert "Check for updates" in text and "confirm/update" not in text
+    assert c.get("/apps/notes/confirm/update", **HOST).location == "/apps/notes"

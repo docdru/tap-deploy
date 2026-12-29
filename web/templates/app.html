@@ -16,10 +16,12 @@
 </section>
 {% endif %}
 
+{% if a.newer_out %}<p class="note wait"><b>{{ a.latest }} is available.</b> This app is not updated from here: change the version on the server.{% if a.notes %} Read the <a href="{{ a.notes }}" rel="noreferrer">release notes</a> first.{% endif %}</p>{% endif %}
+
 <dl>
 <dt>Running version</dt><dd>{{ a.version or "unknown" }}</dd>
-{% if a.updatable %}
-<dt>Newest release</dt><dd>{% if a.latest %}{{ a.latest }} <span class="sub">checked {{ a.checked|when }}</span>{% else %}not checked yet{% endif %}</dd>
+{% if a.updatable or a.watched %}
+<dt>Newest release</dt><dd>{% if a.latest %}{{ a.latest }} <span class="sub">checked {{ a.checked|when }}</span>{% else %}not checked yet{% endif %}{% if a.watched and a.latest and a.version_unknown %} <span class="sub">can't compare it with the running version</span>{% endif %}{% if a.watched and a.notes and not a.newer_out %} <a href="{{ a.notes }}" rel="noreferrer">Release notes</a>{% endif %}</dd>
 {% endif %}
 {% for s in a.services %}
 <dt>{{ s.name }}</dt><dd>{{ s.state }}{% if s.health %}, {{ s.health }}{% endif %} <span class="sub">since {{ s.since|when }}</span></dd>
@@ -29,7 +31,7 @@
 <div class="actions">
 {% if not busy %}
 {% if a.update_available %}<a class="button main" href="{{ url_for('confirm', name=a.name, action='update') }}">Update to {{ a.latest }}</a>{% endif %}
-{% if a.updatable %}<form method="post" action="{{ url_for('check', name=a.name) }}"><input type="hidden" name="csrf" value="{{ login.csrf }}"><button>Check for updates</button></form>{% endif %}
+{% if a.updatable or a.watched %}<form method="post" action="{{ url_for('check', name=a.name) }}"><input type="hidden" name="csrf" value="{{ login.csrf }}"><button>Check for updates</button></form>{% endif %}
 <a class="button" href="{{ url_for('confirm', name=a.name, action='restart') }}">Restart</a>
 {% if a.previous %}<a class="button" href="{{ url_for('confirm', name=a.name, action='rollback') }}">Go back to {{ a.previous }}</a>{% endif %}
 {% endif %}

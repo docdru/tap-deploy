@@ -61,6 +61,10 @@ PULLS_IN_FILES = re.compile(
     r"""^[^#\n]*?(?<![\w./-])(include|extends)["']?\s*:(?=[\s\[{]|$)""", re.M)
 ENV_MOVES_FILES = re.compile(r"^\s*(export\s+)?COMPOSE_(FILE|PATH_SEPARATOR|ENV_FILES)\b", re.M)
 CHECK_CACHE = 60
+RECOGNISE = 15              # newest versions of a watched image that are known by digest
+CHECK_EVERY = 24 * 3600    # look for new versions by itself
+CHECK_RETRY = 3600         # after a failure
+FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -95,7 +99,7 @@ class App:
                 raise Refused(f"config, app {name!r}: {msg}")
 
         need(APP_RE.fullmatch(name), "names use a-z, 0-9 and '-' only")
-        unknown = set(raw) - {"title", "dir", "services", "update"}
+        unknown = set(raw) - {"title", "dir", "services", "files", "update", "watch"}
         need(not unknown, f"unknown settings {sorted(unknown)}")
         self.name = name
         self.title = str(raw.get("title", name))
@@ -107,8 +111,34 @@ class App:
              and all(isinstance(s, str) and SERVICE_RE.fullmatch(s) for s in self.services),
              "'services' must list compose service names")
 
-        up = raw.get("update")
-        self.updatable = up is not None
+        def image_ok(image):
+            host = str(image).split("/")[0]
+            return (isinstance(image, str) and IMAGE_RE.fullmatch(image)
+                    and ("." in host or ":" in host))
+
+        up, watch = raw.get("update"), raw.get("watch")
+        self.updatable, self.watched = up is not None, watch is not None
+        need(not (up and watch), "use either 'update' or 'watch'")
+        self.files = raw.get("files", [])
+        need(isinstance(self.files, list) and all(
+            isinstance(f, str) and FILE_RE.fullmatch(f) for f in self.files),
+            "'files' must list names of compose files in 'dir'")
+        need(not (self.files and up), "'files' doesn't work together with 'update'")
+        self.below = None
+        if self.watched:
+            unknown = set(watch) - {"image", "image_tag", "below", "notes"}
+            need(not unknown, f"unknown watch settings {sorted(unknown)}")
+            need(image_ok(watch.get("image")), "watch 'image' must be registry/name without a tag")
+            self.watch_image = watch["image"]
+            self.image_tag = watch.get("image_tag", "{version}")
+            need(isinstance(self.image_tag, str) and TAG_TEMPLATE_RE.fullmatch(self.image_tag),
+                 "'image_tag' needs exactly one {version}")
+            if "below" in watch:
+                self.below = parse_version(watch["below"])
+                need(self.below, "'below' must look like 2.0.0")
+            self.notes = watch.get("notes")
+            need(self.notes is None or re.fullmatch(r"https://[^\s\"'<>]+", str(self.notes)),
+                 "'notes' must be an https:// address")
         if not self.updatable:
             return
         unknown = set(up) - {"workflow", "images", "git_tag", "image_tag", "backup",
@@ -121,9 +151,7 @@ class App:
         need(isinstance(self.images, dict) and self.images, "'images' is missing")
         for svc, image in self.images.items():
             need(svc in self.services, f"image for unlisted service {svc!r}")
-            need(isinstance(image, str) and IMAGE_RE.fullmatch(image)
-                 and ("." in image.split("/")[0] or ":" in image.split("/")[0]),
-                 f"image {image!r} must be registry/name without a tag")
+            need(image_ok(image), f"image {image!r} must be registry/name without a tag")
         self.git_tag = up.get("git_tag", "v{version}")
         self.image_tag = up.get("image_tag", "{version}")
         for t in (self.git_tag, self.image_tag):
@@ -144,6 +172,9 @@ class App:
         self.starting_version = up.get("starting_version")
         need(self.starting_version is None or parse_version(self.starting_version),
              "'starting_version' must look like 1.2.3")
+
+    def compose_args(self):
+        return [a for f in self.files for a in ("-f", f)]
 
     @property
     def repo(self):
@@ -193,6 +224,14 @@ def parse_version(text):
     if not isinstance(text, str) or not VERSION_RE.fullmatch(text):
         return None
     return tuple(int(x) for x in text.split("."))
+
+
+def full_name(image):
+    """The image name with its registry, as in the config: postgres is on Docker Hub."""
+    first, _, rest = image.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        return "docker.io/" + rest if first == "index.docker.io" else image
+    return f"docker.io/{image}" if rest else f"docker.io/library/{image}"
 
 
 class Registry:
@@ -359,7 +398,7 @@ class Helper:
     def __init__(self, config):
         self.cfg = config
         self.lock = threading.Lock()      # one change at a time, over all apps
-        self.jobs, self.latest, self.recent = {}, {}, {}
+        self.jobs, self.latest, self.failed, self.recent = {}, {}, {}, {}
         self.check_locks = {n: threading.Lock() for n in config.apps}
         for p in [*reversed(config.state_dir.parents), config.state_dir]:
             if not p.exists():          # chmod, since a default ACL can override the mode
@@ -371,7 +410,7 @@ class Helper:
 
     # -- commands
 
-    def run(self, argv, timeout, cwd="/", check=True, limit=None):
+    def run(self, argv, timeout, cwd="/", check=True, limit=None, files=()):
         env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                "HOME": str(self.cfg.state_dir / "cosign"), "LANG": "C.UTF-8"}
         if self.cfg.docker_config:
@@ -387,37 +426,43 @@ class Helper:
         out = p.stdout[-limit:] if limit else p.stdout
         if check and p.returncode:
             err = p.stderr.decode(errors="replace").strip()[-600:]
-            if argv[1] == "compose" and not self.config_ok(cwd):
+            if argv[1] == "compose" and not self.config_ok(cwd, files):
                 # Compose quotes the bad line, which may hold a password.
                 raise Refused(f"Compose can't read the files in {cwd}. For the reason, run "
-                              "there as root: docker compose config -q")
+                              "there as root: " + " ".join(["docker compose", *files, "config -q"]))
             LOG.error("%s failed (%s): %s", argv, p.returncode, err)
             raise Refused(f"{Path(argv[0]).name} {argv[1]} failed: {err}")
         return out.decode(errors="replace")
 
-    def config_ok(self, cwd):
-        return subprocess.run([self.cfg.docker, "compose", "config", "-q"], cwd=cwd,
+    def config_ok(self, cwd, files=()):
+        return subprocess.run([self.cfg.docker, "compose", *files, "config", "-q"], cwd=cwd,
                               env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/"},
                               stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=60).returncode == 0
 
     def compose(self, app, *args, timeout=120, **kw):
         self.check_dir(app)
-        return self.run([self.cfg.docker, "compose", *args], timeout, cwd=app.dir, **kw)
+        files = app.compose_args()
+        return self.run([self.cfg.docker, "compose", *files, *args], timeout, cwd=app.dir,
+                        files=files, **kw)
 
     def check_dir(self, app):
         """Whoever can edit the compose file controls the host, so only root may."""
-        base = [app.dir / f for f in COMPOSE_FILES if os.path.lexists(app.dir / f)]
-        if not base:
-            raise Refused(f"no compose file in {app.dir}")
-        over = [app.dir / f for f in OVERRIDE_FILES if os.path.lexists(app.dir / f)]
+        base = [app.dir / f for f in app.files or COMPOSE_FILES if os.path.lexists(app.dir / f)]
+        if not base or app.files and len(base) != len(app.files):
+            raise Refused(f"{'a' if app.files else 'no'} compose file "
+                          f"{'is missing ' if app.files else ''}in {app.dir}")
+        over = [app.dir / f for f in OVERRIDE_FILES
+                if not app.files and os.path.lexists(app.dir / f)]
         for f in base + over + [p for p in [app.dir / ".env"] if os.path.lexists(p)]:
             only_root_writes(f)
             text = f.read_text(errors="replace")
             if f.name == ".env":
-                if ENV_MOVES_FILES.search(text):
+                # With 'files' the names are given on the command line, which wins over .env.
+                moved = {m[2] for m in ENV_MOVES_FILES.finditer(text)}
+                if moved - ({"FILE", "PATH_SEPARATOR"} if app.files else set()):
                     raise Refused(f"{f} sets COMPOSE_FILE or similar; tap-deploy needs the "
-                                  "standard file names")
+                                  "standard file names, or 'files' for an app without updates")
             elif m := PULLS_IN_FILES.search(text):
                 raise Refused(f"{f} uses '{m[1]}', which tap-deploy doesn't support: it "
                               "couldn't check who may change the other file")
@@ -448,11 +493,16 @@ class Helper:
             labels = c["Config"].get("Labels") or {}
             if labels.get("com.docker.compose.oneoff") == "True":
                 continue
-            found[labels.get("com.docker.compose.service")] = c
+            svc = labels.get("com.docker.compose.service")
+            # An interrupted `up` can leave a second container behind that never ran.
+            if svc not in found or c["State"]["Status"] == "running":
+                found[svc] = c
         return found
 
     def current(self, app, containers, state):
         """Running version: from our own record, else image label, else image tag."""
+        if app.watched:
+            return self.watched_version(app, containers)
         svc = next(iter(app.images)) if app.updatable else app.services[0]
         c = containers.get(svc)
         if not c:
@@ -468,6 +518,33 @@ class Helper:
             if v and parse_version(v.removeprefix("v")):
                 return v.removeprefix("v")
         return getattr(app, "starting_version", None) or tag
+
+    def watched_version(self, app, containers):
+        """The version of the watched image: from its tag, else by comparing its digest with
+        those of the newest versions, else from its label, else just the tag. A label can be
+        left over from the image that this one was built on."""
+        for c in containers.values():
+            path, slash, last = c["Config"]["Image"].split("@")[0].rpartition("/")
+            name, _, tag = last.partition(":")
+            if full_name(path + slash + name) != app.watch_image:
+                continue
+            pre, post = app.image_tag.split("{version}")
+            if tag.startswith(pre) and tag.endswith(post):
+                version = tag[len(pre):len(tag) - len(post)]
+                if parse_version(version):
+                    return version
+            known = self.latest.get(app.name, {}).get("digests")
+            if known:
+                # Fails if the image was replaced by a newer one that isn't running yet.
+                out = self.run([self.cfg.docker, "image", "inspect", c["Image"]], 30, check=False)
+                refs = [r for i in json.loads(out or "[]") for r in i.get("RepoDigests") or []]
+                found = [known[d] for d in (r.rpartition("@")[2] for r in refs) if d in known]
+                if found:
+                    return max(found, key=parse_version)
+            label = (c["Config"].get("Labels") or {}).get("org.opencontainers.image.version")
+            version = str(label or "").removeprefix("v")
+            return version if parse_version(version) else tag or "latest"
+        return None
 
     @staticmethod
     def newer(version, running, state):
@@ -486,7 +563,8 @@ class Helper:
              "latest": latest and latest["version"], "checked": latest and latest["at"],
              "repo": app.repo if app.updatable else None, "release_tag": None,
              "update_available": False, "previous": None, "interrupted": False,
-             "version_unknown": False}
+             "version_unknown": False, "watched": app.watched, "newer_out": False,
+             "notes": app.notes if app.watched else None}
         try:
             state = self.load(app)
             cs = self.containers(app)
@@ -498,6 +576,10 @@ class Helper:
                     "health": (st.get("Health") or {}).get("Status"),
                     "since": st.get("StartedAt"), "image": c["Config"]["Image"] if c else None})
             d["version"] = self.current(app, cs, state)
+            if app.watched and latest:
+                run = parse_version(d["version"])
+                d["version_unknown"] = run is None
+                d["newer_out"] = bool(run) and parse_version(latest["version"]) > run
             if app.updatable:
                 pending = state.get("pending")
                 back_to = pending["old"] if pending else state.get("previous")
@@ -528,29 +610,74 @@ class Helper:
         return {"service": service, "text": text}
 
     def newest(self, app, fresh=False):
+        """The answer is kept for a while, also a failure, so that asking often doesn't
+        flood the registry."""
         with self.check_locks[app.name]:
-            hit = self.latest.get(app.name)
+            hit, failed = self.latest.get(app.name), self.failed.get(app.name)
+            if failed and not fresh and time.time() - failed["at"] < CHECK_CACHE:
+                raise Refused(failed["error"])
             if hit and not fresh and time.time() - hit["at"] < CHECK_CACHE:
                 return hit["version"]
-            common = None
-            pre, post = app.image_tag.split("{version}")
-            for image in app.images.values():
-                try:
-                    tags = Registry(image, self.cfg.docker_config).tags()
-                except (OSError, ValueError) as e:
-                    raise Refused(f"can't read the versions of {image}: {e}") from None
-                vs = {t[len(pre):len(t) - len(post) or None] for t in tags
-                      if t.startswith(pre) and t.endswith(post)}
-                vs = {v for v in vs if parse_version(v)}
-                common = vs if common is None else common & vs
-            if not common:
-                raise Refused("the registry has no release version (like 1.2.3) of this app")
-            version = max(common, key=parse_version)
-            self.latest[app.name] = {"version": version, "at": time.time()}
-            return version
+            self.failed.pop(app.name, None)
+            try:
+                return self.ask_registry(app)
+            except Refused as e:
+                self.failed[app.name] = {"error": str(e), "at": time.time()}
+                raise
+
+    def ask_registry(self, app):
+        common = None
+        pre, post = app.image_tag.split("{version}")
+        for image in app.images.values() if app.updatable else [app.watch_image]:
+            try:
+                tags = Registry(image, self.cfg.docker_config).tags()
+            except (OSError, ValueError) as e:
+                raise Refused(f"can't read the versions of {image}: {e}") from None
+            vs = {t[len(pre):len(t) - len(post) or None] for t in tags
+                  if t.startswith(pre) and t.endswith(post)}
+            vs = {v for v in vs if parse_version(v)
+                  and (not app.below or parse_version(v) < app.below)}
+            common = vs if common is None else common & vs
+        if not common:
+            raise Refused("the registry has no release version (like 1.2.3) of this app")
+        version = max(common, key=parse_version)
+        self.latest[app.name] = {"version": version, "at": time.time(),
+                                 "digests": self.digests(app, common) if app.watched else {}}
+        return version
+
+    def digests(self, app, versions):
+        """Which digest is which version, for the newest ones: a container that runs a tag
+        such as "latest" is recognised this way."""
+        registry, found = Registry(app.watch_image, self.cfg.docker_config), {}
+        for v in sorted(versions, key=parse_version)[-RECOGNISE:]:
+            try:
+                found[registry.digest(app.image_tag.replace("{version}", v))] = v
+            except (Refused, OSError, ValueError) as e:
+                LOG.warning("no digest of %s %s: %s", app.name, v, e)
+        return found
 
     def op_check(self, req):
-        return {"latest": self.newest(self.app(req, update=True))}
+        app = self.app(req)
+        if not (app.updatable or app.watched):
+            raise Refused("checking for updates is not set up for this app")
+        return {"latest": self.newest(app)}
+
+    def check_daily(self):
+        """Fill in the newest versions, so that the page shows them without being asked."""
+        while True:
+            wait = CHECK_EVERY
+            for app in self.cfg.apps.values():
+                if not (app.updatable or app.watched):
+                    continue
+                try:
+                    self.newest(app, fresh=True)
+                except Refused as e:
+                    wait = CHECK_RETRY
+                    LOG.warning("check of %s: %s", app.name, e)
+                except Exception:  # noqa: BLE001
+                    wait = CHECK_RETRY
+                    LOG.exception("check of %s failed", app.name)
+            time.sleep(wait)
 
     # -- changes
 
@@ -1060,6 +1187,7 @@ def main(argv):
     # Stop taking requests on SIGTERM, but let a running update finish (job threads are joined).
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     helper.start_recovery()
+    threading.Thread(target=helper.check_daily, daemon=True).start()
     LOG.info("listening on %s for %d apps", helper.cfg.socket, len(helper.cfg.apps))
     server.serve_forever()
     return 0
