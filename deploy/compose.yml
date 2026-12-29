@@ -1,8 +1,9 @@
+# The web page. It never gets near Docker: all it shares with the helper is the socket.
 services:
   tap-deploy:
     container_name: 'tap-deploy'
-    # digest from the cosign command in docs/install.md, step 4
-    image: 'ghcr.io/OWNER/tap-deploy@sha256:DIGEST'
+    # digest from the signature check in docs/install.md, step 2
+    image: 'ghcr.io/OWNER/tap-deploy@sha256:WEB_DIGEST'
     restart: 'unless-stopped'
     user: '8010:8010'
     read_only: true
@@ -13,5 +14,40 @@ services:
     ports:
       - '127.0.0.1:8095:8000'
     volumes:
-      - './config:/config:ro'
-      - '/run/tap-deploy:/run/tap-deploy'
+      - type: 'bind'
+        source: './config'
+        target: '/config'
+        read_only: true
+        bind: { create_host_path: false }
+      - 'socket:/run/tap-deploy:ro'
+
+  # The helper controls Docker, so it is as powerful as root on the server.
+  helper:
+    container_name: 'tap-deploy-helper'
+    image: 'ghcr.io/OWNER/tap-deploy-helper@sha256:HELPER_DIGEST'
+    restart: 'unless-stopped'
+    stop_grace_period: '20m'            # let a running update finish
+    read_only: true
+    cap_drop: ['ALL']
+    cap_add: ['CHOWN', 'DAC_OVERRIDE', 'FOWNER']      # to copy and restore database files
+    security_opt: ['no-new-privileges:true']
+    mem_limit: '1g'
+    pids_limit: 200
+    network_mode: 'host'                # health_url is on the server's own 127.0.0.1
+    tmpfs: ['/tmp:mode=1777,size=256m']
+    volumes:
+      - 'socket:/run/tap-deploy'
+      # Your apps, at the same path as on the server.
+      - type: 'bind'
+        source: '/opt'
+        target: '/opt'
+      # If this folder isn't there yet, such as on an encrypted disk that is still locked, the
+      # helper must not start.
+      - type: 'bind'
+        source: '/opt/tap-deploy/state'
+        target: '/opt/tap-deploy/state'
+        bind: { create_host_path: false }
+      - '/var/run/docker.sock:/var/run/docker.sock'
+
+volumes:
+  socket:

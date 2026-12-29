@@ -9,6 +9,6 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
   - package-ecosystem: docker
-    directory: /web
+    directories: [/web, /helper]
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }

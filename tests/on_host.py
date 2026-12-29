@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Install the helper as a systemd service, as docs/install.md does, and update an app.
+"""Start both containers with the real compose file, as docs/install.md does, and update an app.
 
 Changes the machine it runs on, so it only runs on a throwaway one, such as in CI.
 """
 import json
 import os
-import shutil
-import socket
+import re
+import signal
 import subprocess
 import sys
 import time
@@ -17,25 +17,34 @@ if os.environ.get("THROWAWAY_MACHINE") != "yes":
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE, OLD, PORT = "docker.io/stefanprodan/podinfo", "7.0.0", 18096
 APP = Path("/opt/demo")
+TRUSTED_ROOT = os.environ.get("TAP_DEPLOY_TRUSTED_ROOT")      # below /opt, see e2e.py
 
 
 def sh(*cmd, **kw):
     return subprocess.run(cmd, check=True, text=True, **kw)
 
 
+# Runs in the web container, so it also shows that the page reaches the helper.
+CLIENT = """
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(60)
+s.connect("/run/tap-deploy/helper.sock")
+s.sendall(sys.argv[1].encode() + b"\\n")
+print(s.makefile().readline())
+"""
+
+
 def ask(**req):
     end = time.time() + 60
     while True:
-        try:
-            with socket.socket(socket.AF_UNIX) as s:
-                s.settimeout(60)
-                s.connect("/run/tap-deploy/helper.sock")
-                s.sendall(json.dumps(req).encode() + b"\n")
-                return json.loads(s.makefile().readline())
-        except (OSError, ValueError):       # not up yet, or killed by us
-            if time.time() > end:
-                raise
-            time.sleep(0.3)
+        p = subprocess.run(["docker", "exec", "tap-deploy", "python", "-c", CLIENT,
+                            json.dumps(req)], capture_output=True, text=True)
+        if p.returncode == 0 and p.stdout.strip():
+            return json.loads(p.stdout)
+        if time.time() > end:                   # not up yet, or killed by us
+            raise SystemExit(p.stderr)
+        time.sleep(0.3)
 
 
 def status():
@@ -51,6 +60,13 @@ def finished():
     return s
 
 
+def kill_helper():
+    """Like a crash: Docker sees the process die and starts the container again."""
+    pid = sh("docker", "inspect", "-f", "{{.State.Pid}}", "tap-deploy-helper",
+             capture_output=True).stdout.strip()
+    os.kill(int(pid), signal.SIGKILL)
+
+
 def main():
     os.chown("/opt", 0, 0)
     os.chmod("/opt", 0o755)     # noqa: S103
@@ -64,16 +80,25 @@ def main():
         f'services:\n  web:\n    image: {IMAGE}:{OLD}\n    ports: ["127.0.0.1:{PORT}:9898"]\n')
     sh("docker", "compose", "up", "-d", cwd=APP)
 
-    shutil.copy(shutil.which("cosign"), "/usr/local/bin/cosign")
-    for src, dst, mode in (
-            ("helper/tap_deploy_helper.py", "/usr/local/sbin/tap_deploy_helper.py", "755"),
-            ("deploy/tap-deploy-helper.service", "/etc/systemd/system/", "644"),
-            ("deploy/tap-deploy.tmpfiles.conf", "/etc/tmpfiles.d/tap-deploy.conf", "644")):
-        sh("install", "-o", "root", "-g", "root", "-m", mode, ROOT / src, dst)
-    Path("/etc/tap-deploy").mkdir(mode=0o700)
-    Path("/etc/tap-deploy/helper.toml").write_text(f'''
+    base = Path("/opt/tap-deploy")
+    (base / "state").mkdir(parents=True, mode=0o700)
+    (base / "config").mkdir()
+    (base / "config/web.toml").write_text('''
+base_url = "https://updates.example.org"
+issuer = "https://auth.example.org"
+client_id = "tap-deploy"
+client_secret_file = "/config/client.secret"
+''')
+    (base / "config/client.secret").write_text("x")
+    text = (ROOT / "deploy/compose.yml").read_text()
+    for name, folder in (("tap-deploy-helper", "helper"), ("tap-deploy", "web")):
+        sh("docker", "build", "-q", "-t", f"{name}:test", ROOT / folder)
+        text = re.sub(f"ghcr.io/OWNER/{name}@[^']*", f"{name}:test", text)
+    (base / "compose.yml").write_text(text)
+    (base / "helper.toml").write_text(f'''
 [helper]
 web_uid = 8010
+{f'trusted_root = "{TRUSTED_ROOT}"' if TRUSTED_ROOT else ""}
 [apps.demo]
 dir = "{APP}"
 services = ["web"]
@@ -85,9 +110,7 @@ backup = ["data/app.db"]
 health_timeout = 60
 health_url = "http://127.0.0.1:{PORT}/readyz"
 ''')
-    sh("systemd-tmpfiles", "--create", "/etc/tmpfiles.d/tap-deploy.conf")
-    sh("systemctl", "daemon-reload")
-    sh("systemctl", "enable", "--now", "tap-deploy-helper")
+    sh("docker", "compose", "up", "-d", cwd=base)
 
     new = ask(op="check", app="demo")["latest"]
     print(f"update {OLD} to {new}, and kill the helper once the new version starts")
@@ -98,7 +121,7 @@ health_url = "http://127.0.0.1:{PORT}/readyz"
             break
         assert j["state"] == "running", j
         time.sleep(0.2)
-    sh("systemctl", "kill", "-s", "KILL", "tap-deploy-helper")
+    kill_helper()
     s = finished()
     assert s["job"]["action"] == "recovery" and s["job"]["state"] == "done", s
     assert s["version"] in (OLD, new) and not s["interrupted"], s
@@ -111,11 +134,23 @@ health_url = "http://127.0.0.1:{PORT}/readyz"
     assert finished()["version"] == OLD
     assert (APP / "data/app.db").read_text() == "original"
     assert "podinfo" in ask(op="logs", app="demo")["text"]
-    sh("systemctl", "stop", "tap-deploy-helper")
+
+    print("the page can't reach Docker or the helper's files")
+    for path in ("/var/run/docker.sock", "/opt"):
+        assert subprocess.run(["docker", "exec", "tap-deploy", "ls", path],
+                              capture_output=True).stdout == b"", path
+    print("the helper doesn't start while its folder is missing")
+    sh("docker", "compose", "stop", "helper", cwd=base)
+    (base / "state").rename(base / "away")
+    assert subprocess.run(["docker", "start", "tap-deploy-helper"]).returncode
+    assert not (base / "state").exists()
+    (base / "away").rename(base / "state")
+    sh("docker", "compose", "up", "-d", cwd=base)
+    assert status()["version"] == OLD
     print("all good")
 
 
 try:
     main()
 finally:
-    subprocess.run(["journalctl", "-u", "tap-deploy-helper", "--no-pager", "-n", "60"])
+    subprocess.run(["docker", "logs", "--tail", "60", "tap-deploy-helper"])

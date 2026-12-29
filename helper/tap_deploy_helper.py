@@ -493,6 +493,9 @@ class Helper:
             labels = c["Config"].get("Labels") or {}
             if labels.get("com.docker.compose.oneoff") == "True":
                 continue
+            if labels.get("tap-deploy.role") == "helper":
+                raise Refused("this is the tap-deploy helper, which can't change itself. "
+                              "Update it on the server.")
             svc = labels.get("com.docker.compose.service")
             # An interrupted `up` can leave a second container behind that never ran.
             if svc not in found or c["State"]["Status"] == "running":
@@ -713,7 +716,7 @@ class Helper:
                 job.state = "failed"
             except Exception:  # noqa: BLE001
                 LOG.exception("job crashed")
-                job.step("internal error, see journalctl -u tap-deploy-helper")
+                job.step("internal error, see the helper's log")
                 job.state = "failed"
             finally:
                 job.finished = time.time()
@@ -734,6 +737,7 @@ class Helper:
         app = self.app(req)
         if app.updatable and self.load(app).get("pending"):
             raise Refused("the last change was interrupted; go back first")
+        self.containers(app)            # refuses the helper itself
         job = Job("restart", self.user(req))
 
         def work():
@@ -1079,7 +1083,8 @@ class Helper:
             except Exception as e:  # noqa: BLE001
                 LOG.exception("recovery of %s failed", app.name)
                 self.jobs[app.name] = job
-                job.step(str(e) if isinstance(e, Refused) else "internal error, see the journal")
+                job.step(str(e) if isinstance(e, Refused)
+                         else "internal error, see the helper's log")
                 job.state = "failed"
             finally:
                 job.finished = time.time()
@@ -1110,7 +1115,7 @@ class Helper:
             return {"ok": False, "error": str(e)}
         except Exception:  # noqa: BLE001
             LOG.exception("request failed")
-            return {"ok": False, "error": "internal error, see journalctl -u tap-deploy-helper"}
+            return {"ok": False, "error": "internal error, see the helper's log"}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -1147,6 +1152,10 @@ class Server(socketserver.ThreadingUnixStreamServer):
             if not stat.S_ISSOCK(os.lstat(path).st_mode):
                 raise Refused(f"{path} exists and is not a socket")
             os.unlink(path)
+        folder = Path(path).parent
+        if folder == Path("/run/tap-deploy"):       # a new volume belongs to root alone
+            os.chown(folder, 0, helper.cfg.web_uid)
+            os.chmod(folder, 0o750)         # noqa: S103
         old = os.umask(0o177)
         try:
             super().__init__(path, Handler)

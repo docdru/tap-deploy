@@ -705,3 +705,18 @@ def test_leftover_container_does_not_hide_the_running_one(box, helper, order):
     helper.compose = lambda *a, **k: "a b"
     helper.run = lambda *a, **k: json.dumps(both)
     assert helper.containers(helper.cfg.apps["notes"])["web"]["Id"] == "running"
+
+
+def test_the_helper_itself_is_never_changed(helper):
+    helper.compose = lambda *a, **k: "a"
+    helper.run = lambda *a, **k: json.dumps([{"Config": {"Labels": {
+        "com.docker.compose.service": "web", "tap-deploy.role": "helper"}},
+        "State": {"Status": "running"}}])
+    assert "can't change itself" in helper.handle({"op": "restart", "app": "notes"})["error"]
+    assert "can't change itself" in helper.handle({"op": "status"})["apps"][0]["error"]
+    for change in (lambda a, j: helper.update(a, "1.10.0", j), helper.rollback):
+        helper.newest = lambda *a, **k: "1.10.0"
+        (helper.cfg.state_dir / "apps/notes.json").write_text(json.dumps(
+            {"previous": {"version": "1.0.0", "pins": {}}}))
+        with pytest.raises(h.Refused, match="can't change itself"):
+            change(helper.cfg.apps["notes"], h.Job("x", "alice"))

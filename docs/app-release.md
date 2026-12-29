@@ -1,6 +1,6 @@
 # Making an app ready for tap-deploy
 
-The app needs a workflow that builds the image on a version tag, pushes it and signs it. Use this repo's [release.yml](../.github/workflows/release.yml) as the template; usually only `context` changes.
+The app needs a workflow that builds the image on a version tag, pushes it and signs it. Use this repo's [release.yml](../.github/workflows/release.yml) as the template; usually only the images in `matrix` change.
 
 What matters:
 - **Trigger:** a pushed tag such as `v1.2.3`. A run started from a branch gets a different signature and is refused.
