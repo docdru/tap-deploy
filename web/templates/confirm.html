@@ -4,7 +4,6 @@
 {% if action == "update" %}
 <h1>Update {{ a.title }} to {{ a.latest }}?</h1>
 <p>{{ a.version or "An unknown version" }} is running now. The signature is checked first. If the new version doesn't start, the old one comes back by itself.</p>
-<p><a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">What's new in {{ a.latest }}</a></p>
 {% elif action == "rollback" %}
 <h1>Go back to {{ a.title }} {{ a.previous }}?</h1>
 {% if a.interrupted %}<p>This undoes the interrupted change. If a copy of the data was made before it, that copy comes back too.</p>
@@ -21,4 +20,14 @@
 </form>
 <a class="button" href="{{ url_for('detail', name=a.name) }}">Cancel</a>
 </div>
+{% if action == "update" %}
+<h2>What's new</h2>
+{% for n in notes or [] %}
+<h3>{{ n.version }}</h3>
+<pre class="text">{{ n.text }}{% if n.cut %}
+[cut]{% endif %}</pre>
+{% else %}<p>{% if notes is none %}The release notes can't be read right now.{% else %}This update has no release notes.{% endif %}</p>
+{% endfor %}
+<p class="sub">From <a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">GitHub</a>. The notes are not part of the signature check.</p>
+{% endif %}
 {% endblock %}

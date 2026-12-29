@@ -7,6 +7,7 @@ requests that the root helper accepts.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -27,6 +28,9 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 ACTIONS = ("restart", "update", "rollback")
 NEXT_RE = re.compile(r"/(apps/[a-z0-9-]{1,40}(/confirm/(restart|update|rollback))?)?")
 VERSION_RE = re.compile(r"\d{1,9}\.\d{1,9}\.\d{1,9}")
+NOTES_CACHE, NOTES_MAX = 600, 6000     # seconds; characters per release
+# Control characters, and those that change the reading direction
+UNPRINTABLE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 SESSION_COOKIE, LOGIN_COOKIE = "__Host-tap-deploy", "__Host-tap-deploy-login"
 
 
@@ -191,6 +195,62 @@ def helper_call(path, timeout=60):
     return call
 
 
+def fetch_releases(repo):
+    """The newest releases of a public GitHub repo, without a login."""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{urllib.parse.quote(repo)}/releases?per_page=20",
+        headers={"Accept": "application/vnd.github+json"})
+    with _opener.open(req, timeout=5) as r:
+        return json.loads(r.read(4 << 20))
+
+
+def version_tuple(text):
+    ok = isinstance(text, str) and VERSION_RE.fullmatch(text)
+    return tuple(int(x) for x in text.split(".")) if ok else None
+
+
+class Notes:
+    """Release notes for the confirm page. They are not signed, so they are only ever shown as
+    plain text, and an update never depends on them."""
+
+    def __init__(self, fetch=fetch_releases):
+        self.fetch, self.cache, self.lock = fetch, {}, threading.Lock()
+
+    def releases(self, repo):
+        with self.lock:
+            hit = self.cache.get(repo)
+            if hit and time.time() - hit[0] < NOTES_CACHE:
+                return hit[1]
+        try:
+            found = [(r["tag_name"], str(r.get("body") or "")) for r in self.fetch(repo)]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError,
+                http.client.HTTPException):
+            found = None
+        with self.lock:
+            self.cache[repo] = (time.time(), found)
+        return found
+
+    def between(self, a):
+        """The notes of every version after the running one, up to the offered one, newest
+        first. None if GitHub gave no answer."""
+        found = self.releases(a["repo"])
+        if found is None:
+            return None
+        before, _, after = a["release_tag"].partition(a["latest"])
+        running, latest = version_tuple(a["version"]), version_tuple(a["latest"])
+        notes = {}
+        for tag, body in found:
+            if not (isinstance(tag, str) and tag.startswith(before) and tag.endswith(after)):
+                continue
+            version = tag[len(before):len(tag) - len(after)]
+            v = version_tuple(version)
+            text = UNPRINTABLE_RE.sub("", body).strip()
+            if v and running and running < v <= latest and text:
+                notes[v] = {"version": version, "text": text[:NOTES_MAX],
+                            "cut": len(text) > NOTES_MAX}
+        return [notes[v] for v in sorted(notes, reverse=True)]
+
+
 def load_config(path):
     with open(path, "rb") as f:
         cfg = tomllib.load(f)
@@ -199,19 +259,22 @@ def load_config(path):
     return cfg
 
 
-def create_app(cfg, helper=None, fetch=fetch_json):
+def create_app(cfg, helper=None, fetch=fetch_json, releases=fetch_releases):
     cfg = {"admin_group": "admins", "require_mfa": True, "socket": "/run/tap-deploy/helper.sock",
            "idle_minutes": 30, "session_hours": 8, "fresh_minutes": 10,
-           "timezone": "UTC"} | cfg
+           "timezone": "UTC", "links": []} | cfg
     cfg["base_url"] = cfg["base_url"].rstrip("/")
     base = urllib.parse.urlsplit(cfg["base_url"])
     if base.scheme != "https" or base.path:
         raise SystemExit("base_url must be https://name without a path")
+    if not all(str(x.get("url", "")).startswith("https://") and x.get("title")
+               for x in cfg["links"]):
+        raise SystemExit("each of the links needs a title and an https:// url")
     tz = ZoneInfo(cfg["timezone"])
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 8 * 1024
     app.jinja_options = {"autoescape": True}
-    oidc = OIDC(cfg, fetch)
+    oidc, notes = OIDC(cfg, fetch), Notes(releases)
     sessions = Sessions(cfg["idle_minutes"] * 60, cfg["session_hours"] * 3600)
     signer = URLSafeTimedSerializer(secrets.token_bytes(32), salt="login")
     call = helper or helper_call(cfg["socket"])
@@ -346,7 +409,7 @@ def create_app(cfg, helper=None, fetch=fetch_json):
     @app.get("/")
     def index():
         apps = call(op="status")["apps"]
-        return page("index.html", apps=apps,
+        return page("index.html", apps=apps, links=cfg["links"],
                     busy=any(a["job"] and a["job"]["state"] == "running" for a in apps))
 
     @app.get("/apps/<name>")
@@ -382,7 +445,8 @@ def create_app(cfg, helper=None, fetch=fetch_json):
             return redirect(url_for("detail", name=name))
         if not is_fresh():
             return redirect(url_for("login", fresh=1, next=request.path))
-        return page("confirm.html", a=a, action=action)
+        return page("confirm.html", a=a, action=action,
+                    notes=notes.between(a) if action == "update" else None)
 
     @app.post("/apps/<name>/<action>")
     def act(name, action):

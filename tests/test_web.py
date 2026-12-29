@@ -58,6 +58,15 @@ class FakeHelper:
             return {"text": "one\n\x1b[31m<script>alert(1)</script>\n"}
         return {"started": True}
 
+    notes = ()
+
+    def releases(self, repo):
+        assert repo == "alice/notes"
+        self.asked = getattr(self, "asked", 0) + 1
+        if isinstance(self.notes, Exception):
+            raise self.notes
+        return self.notes
+
     def changes(self):
         return [c for c in self.calls if c["op"] not in ("status", "logs")]
 
@@ -66,7 +75,7 @@ class FakeHelper:
 def env():
     idp, helper = IdP(), FakeHelper()
     a = web.create_app({"base_url": BASE, "issuer": ISS, "client_id": "tap-deploy",
-                        "client_secret": "s"}, helper, idp)
+                        "client_secret": "s"}, helper, idp, helper.releases)
     return a.test_client(), idp, helper, a
 
 
@@ -198,3 +207,71 @@ def test_logout_and_idle_end_the_session(env):
 def test_other_host_name_is_refused(env):
     c, *_ = env
     assert c.get("/", base_url="https://evil.example.org").status_code == 400
+
+
+def confirm_page(env, notes):
+    c, idp, helper, _ = env
+    helper.notes = notes
+    login(c, idp, fresh=True)
+    r = c.get("/apps/notes/confirm/update", **HOST)
+    assert r.status_code == 200 and "<button class=\"main\">Update</button>" in r.text
+    return r.text
+
+
+def test_notes_of_all_skipped_versions_as_plain_text(env):
+    text = confirm_page(env, [
+        {"tag_name": "v1.0.5", "body": "older fix"},
+        {"tag_name": "v1.1.0", "body": "<script>x</script> [a](https://evil.example.org)\u202e\x1b"},
+        {"tag_name": "v1.0.0", "body": "already running"},
+        {"tag_name": "v1.2.0", "body": "not offered yet"},
+        {"tag_name": "v1.1.0-rc1", "body": "test version"},
+        {"tag_name": "other-1.0.6", "body": "other product"},
+        {"tag_name": "v1.0.7", "body": None}])
+    assert text.index("&lt;script&gt;x&lt;/script&gt; [a](https://evil") < text.index("older fix")
+    assert not re.search("<script|href=.https://evil|\u202e|\x1b", text)
+    for other in ("already running", "not offered", "test version", "other product", "1.0.7"):
+        assert other not in text
+    env[0].get("/apps/notes/confirm/update", **HOST)
+    assert env[2].asked == 1                    # kept for a while
+
+
+def test_long_notes_are_cut(env):
+    text = confirm_page(env, [{"tag_name": "v1.1.0", "body": "x" * 100000}])
+    assert "[cut]" in text and len(text) < 10000
+
+
+@pytest.mark.parametrize("notes", [
+    OSError("down"), TimeoutError(), ValueError("not JSON"), {"message": "Not Found"},
+    [{"body": "x"}], [None], None, 5])
+def test_update_works_without_notes(env, notes):
+    assert "be read right now" in confirm_page(env, notes)
+
+
+def test_no_notes_written(env):
+    assert "has no release notes" in confirm_page(env, [])
+
+
+def test_notes_only_after_a_login(env):
+    env[0].get("/apps/notes/confirm/update", **HOST)
+    assert not hasattr(env[2], "asked")
+
+
+def with_links(links):
+    helper = FakeHelper()
+    return web.create_app({"base_url": BASE, "issuer": ISS, "client_id": "tap-deploy",
+                           "client_secret": "s", "links": links}, helper, IdP()).test_client()
+
+
+def test_links_from_the_config():
+    c = with_links([{"title": "Checks <b>", "url": "https://git.example.org/checks"}])
+    assert "Checks" not in c.get("/", **HOST).text          # not before the login
+    login(c, c.application.oidc.fetch)
+    assert ('<a href="https://git.example.org/checks" rel="noreferrer">Checks &lt;b&gt;</a>'
+            in c.get("/", **HOST).text)
+
+
+@pytest.mark.parametrize("link", [
+    {"title": "x", "url": "javascript:alert(1)"}, {"title": "x"}, {"url": "https://example.org"}])
+def test_bad_links_stop_the_start(link):
+    with pytest.raises(SystemExit):
+        with_links([link])

@@ -8,3 +8,9 @@ timezone = "Europe/Zurich"
 # fresh_minutes = 10      changes need a login at most this old
 # idle_minutes = 30
 # session_hours = 8
+
+# Links at the bottom of the start page, such as to your monitoring or security checks.
+# Only a link: tap-deploy never opens it, and the site behind it needs its own login.
+# [[links]]
+# title = "Security checks"
+# url = "https://github.com/alice/checks/actions"
