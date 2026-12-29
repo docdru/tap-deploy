@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% from "_state.html" import state %}
+{% block main %}
+<ul class="apps">
+{% for a in apps %}
+<li><a href="{{ url_for('detail', name=a.name) }}">
+<strong>{{ a.title }}</strong> {{ state(a) }}
+<span class="sub">{{ a.version or "unknown version" }}{% if a.update_available %} · <b>{{ a.latest }} available</b>{% endif %}</span>
+</a></li>
+{% endfor %}
+</ul>
+{% endblock %}
