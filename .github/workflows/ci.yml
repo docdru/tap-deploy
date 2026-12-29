@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with: { cosign-release: v3.1.7 }
+      - run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q --require-hashes -r web/requirements.txt
+          /tmp/venv/bin/pip install -q pytest ruff
+      - run: /tmp/venv/bin/ruff check .
+      - name: Unit tests (as root, like the helper)
+        run: sudo /tmp/venv/bin/pytest -q -p no:cacheprovider
+      - name: End to end with a real signed image
+        run: sudo env "PATH=$PATH" python3 tests/e2e.py
+      - run: docker build web

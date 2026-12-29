@@ -1,0 +1,199 @@
+import json
+import re
+import time
+import urllib.parse
+
+import app as web
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+BASE, ISS = "https://updates.example.org", "https://auth.example.org"
+KEY, OTHER = (rsa.generate_private_key(65537, 2048) for _ in range(2))
+HOST = {"base_url": BASE}
+
+
+class IdP:
+    """A stand-in for Authelia; tests change its answers."""
+    def __init__(self):
+        self.claims, self.info, self.key, self.alg, self.nonce = {}, {}, KEY, "RS256", None
+
+    def __call__(self, url, data=None, headers=None):
+        if url.endswith("openid-configuration"):
+            return {"issuer": ISS, "authorization_endpoint": ISS + "/authz",
+                    "token_endpoint": ISS + "/token", "userinfo_endpoint": ISS + "/userinfo",
+                    "jwks_uri": ISS + "/jwks"}
+        if url.endswith("/jwks"):
+            k = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key()))
+            return {"keys": [k | {"kid": "k1", "alg": "RS256"}]}
+        if url.endswith("/token"):
+            now = int(time.time())
+            c = {"iss": ISS, "aud": "tap-deploy", "sub": "u1", "iat": now, "exp": now + 60,
+                 "nonce": self.nonce, "auth_time": now, "amr": ["pwd", "otp", "mfa"]} | self.claims
+            key = self.key if self.alg != "HS256" else b"x" * 32
+            return {"access_token": "at", "id_token": jwt.encode(
+                c, None if self.alg == "none" else key, algorithm=self.alg,
+                headers={"kid": "k1"})}
+        return {"sub": "u1", "preferred_username": "alice", "groups": ["admins"]} | self.info
+
+
+class FakeHelper:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, **req):
+        self.calls.append(req)
+        if req.get("app", "notes") != "notes":
+            raise web.HelperError("unknown app")
+        if req["op"] == "status":
+            return {"apps": [{
+                "name": "notes", "title": "Notes <b>", "updatable": True, "error": None,
+                "services": [{"name": "web", "state": "running", "health": "healthy",
+                              "since": "2026-01-02T03:04:05.123456789Z", "image": "x"}],
+                "version": "1.0.0", "latest": "1.1.0", "checked": 1.0, "job": None,
+                "repo": "alice/notes", "release_tag": "v1.1.0", "update_available": True,
+                "previous": "0.9.0", "interrupted": False}]}
+        if req["op"] == "logs":
+            return {"text": "one\n\x1b[31m<script>alert(1)</script>\n"}
+        return {"started": True}
+
+    def changes(self):
+        return [c for c in self.calls if c["op"] not in ("status", "logs")]
+
+
+@pytest.fixture
+def env():
+    idp, helper = IdP(), FakeHelper()
+    a = web.create_app({"base_url": BASE, "issuer": ISS, "client_id": "tap-deploy",
+                        "client_secret": "s"}, helper, idp)
+    return a.test_client(), idp, helper, a
+
+
+def login(c, idp, fresh=False, nxt="/"):
+    r = c.get(f"/login?next={nxt}" + ("&fresh=1" if fresh else ""), **HOST)
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(r.location).query)
+    idp.nonce = q["nonce"][0]
+    return c.get(f"/callback?code=c&state={q['state'][0]}", **HOST), q
+
+
+def csrf(c):
+    return re.search(r'name="csrf" value="([^"]+)"', c.get("/", **HOST).text)[1]
+
+
+def post(c, path, origin=BASE, **data):
+    return c.post(path, data=data, headers={"Origin": origin} if origin else {}, **HOST)
+
+
+def test_nothing_without_login(env):
+    c, _, helper, _ = env
+    for path in ("/", "/apps/notes", "/apps/notes/logs", "/apps/notes/confirm/update"):
+        assert c.get(path, **HOST).location.startswith("/login")
+    assert post(c, "/apps/notes/restart").status_code == 401
+    assert not helper.calls
+
+
+def test_login_and_cookie_flags(env):
+    c, idp, *_ = env
+    r, q = login(c, idp, nxt="/apps/notes")
+    assert r.location == "/apps/notes" and q["code_challenge_method"] == ["S256"]
+    s = next(h for h in r.headers.getlist("Set-Cookie") if h.startswith("__Host-tap-deploy="))
+    assert all(x in s for x in ("Secure", "HttpOnly", "SameSite=Lax", "Path=/"))
+    assert c.get("/", **HOST).status_code == 200
+
+
+@pytest.mark.parametrize("bad", [
+    {"claims": {"amr": ["pwd"]}}, {"claims": {"amr": None}}, {"claims": {"nonce": "x"}},
+    {"claims": {"aud": "immich"}}, {"claims": {"iss": "https://evil.example.org"}},
+    {"claims": {"exp": 1}}, {"claims": {"azp": "other"}}, {"claims": {"auth_time": None}},
+    {"info": {"groups": ["family"]}}, {"info": {"groups": "admins"}}, {"info": {"groups": None}},
+    {"info": {"sub": "u2"}}, {"key": OTHER}, {"alg": "none"}, {"alg": "HS256"}])
+def test_bad_logins_are_refused(env, bad):
+    c, idp, *_ = env
+    for k, v in bad.items():
+        setattr(idp, k, v)
+    r, _ = login(c, idp)
+    assert r.status_code == 403
+    assert c.get("/", **HOST).status_code == 302
+
+
+def test_state_must_match(env):
+    c, idp, *_ = env
+    c.get("/login", **HOST)
+    assert c.get("/callback?code=c&state=wrong", **HOST).status_code == 403
+    assert c.get("/callback?code=c", **HOST).status_code == 403
+
+
+def test_open_redirect(env):
+    c, idp, *_ = env
+    for nxt in ("https://evil.example.org", "//evil.example.org", "/%5Cevil.example.org"):
+        r, _ = login(c, idp, nxt=nxt)
+        assert r.location == "/"
+
+
+def test_actions_need_csrf_and_origin(env):
+    c, idp, helper, _ = env
+    login(c, idp)
+    t = csrf(c)
+    assert post(c, "/apps/notes/restart").status_code == 403
+    assert post(c, "/apps/notes/restart", csrf="é").status_code == 403
+    for o in ("https://other.example.org", "null", None):
+        assert post(c, "/apps/notes/restart", origin=o, csrf=t).status_code == 403
+    assert not helper.changes()
+    assert post(c, "/apps/notes/restart", csrf=t).status_code == 303
+    assert helper.changes() == [{"op": "restart", "app": "notes", "user": "alice"}]
+
+
+def test_old_login_must_be_renewed_for_changes(env):
+    c, idp, helper, _ = env
+    idp.claims = {"auth_time": int(time.time()) - 3600}
+    login(c, idp)
+    t = csrf(c)
+    assert post(c, "/apps/notes/update", csrf=t, version="1.1.0").status_code == 403
+    assert "fresh=1" in c.get("/apps/notes/confirm/update", **HOST).location
+    assert not helper.changes()
+    r, q = login(c, idp, fresh=True)         # provider silently reuses the old login
+    assert q["prompt"] == ["login"] and r.status_code == 403
+    idp.claims = {}
+    login(c, idp, fresh=True)
+    assert c.get("/apps/notes/confirm/update", **HOST).status_code == 200
+
+
+def test_update_passes_only_a_version(env):
+    c, idp, helper, _ = env
+    login(c, idp)
+    t = csrf(c)
+    for v in ("", "latest", "1.1.0; id", "1.1.0\n"):
+        assert post(c, "/apps/notes/update", csrf=t, version=v).status_code == 400
+    assert post(c, "/apps/notes/exec", csrf=t).status_code == 404
+    assert post(c, "/apps/other/restart", csrf=t).status_code == 404
+    assert not helper.changes()
+    post(c, "/apps/notes/update", csrf=t, version="1.1.0", image="evil", app="other")
+    assert helper.changes() == [
+        {"op": "update", "app": "notes", "user": "alice", "version": "1.1.0"}]
+
+
+def test_logs_and_titles_are_escaped(env):
+    c, idp, *_ = env
+    login(c, idp)
+    r = c.get("/apps/notes/logs", **HOST)
+    assert "<script>" not in r.text and "&lt;script&gt;" in r.text and "\x1b" not in r.text
+    assert "Notes &lt;b&gt;" in r.text
+    assert "script-src" not in r.headers["Content-Security-Policy"]
+    assert r.headers["Content-Security-Policy"].startswith("default-src 'none'")
+    assert r.headers["Cache-Control"] == "no-store"
+
+
+def test_logout_and_idle_end_the_session(env):
+    c, idp, _, a = env
+    login(c, idp)
+    assert post(c, "/logout", csrf=csrf(c)).status_code == 200
+    assert c.get("/", **HOST).status_code == 302
+    login(c, idp)
+    for s in a.sessions_store.items.values():
+        s["seen"] -= 31 * 60
+    assert c.get("/", **HOST).status_code == 302
+
+
+def test_other_host_name_is_refused(env):
+    c, *_ = env
+    assert c.get("/", base_url="https://evil.example.org").status_code == 400

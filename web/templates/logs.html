@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Logs of {{ a.title }}{% endblock %}
+{% block main %}
+<h1><a href="{{ url_for('detail', name=a.name) }}">{{ a.title }}</a> logs</h1>
+<nav>
+{% for s in a.services %}<a {% if s.name == service %}aria-current="page"{% endif %} href="{{ url_for('logs', name=a.name, service=s.name, lines=lines) }}">{{ s.name }}</a>{% endfor %}
+<a href="{{ url_for('logs', name=a.name, service=service, lines=lines) }}">Refresh</a>
+{% if lines == "200" %}<a href="{{ url_for('logs', name=a.name, service=service, lines=1000) }}">1000 lines</a>{% endif %}
+</nav>
+<p class="sub">Newest first, times in UTC.</p>
+<pre>{% for r in rows %}{{ r }}
+{% else %}No log lines.{% endfor %}</pre>
+{% endblock %}

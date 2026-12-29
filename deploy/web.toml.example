@@ -1,0 +1,10 @@
+base_url = "https://updates.example.org"
+issuer = "https://auth.example.org"
+client_id = "tap-deploy"
+client_secret_file = "/config/client.secret"
+admin_group = "admins"
+timezone = "Europe/Zurich"
+# require_mfa = true      the login must report a second factor
+# fresh_minutes = 10      changes need a login at most this old
+# idle_minutes = 30
+# session_hours = 8

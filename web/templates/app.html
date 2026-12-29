@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% from "_state.html" import state %}
+{% block title %}{{ a.title }}{% endblock %}
+{% block main %}
+<h1>{{ a.title }} {{ state(a) }}</h1>
+{% if a.error %}<p class="note bad">{{ a.error }}</p>{% endif %}
+{% if a.interrupted %}<p class="note bad">The last change was interrupted. Check that the app works, then update or go back.</p>{% endif %}
+
+{% if a.job %}
+<section class="note {{ {'done': 'ok', 'failed': 'bad'}.get(a.job.state, 'wait') }}">
+<b>{{ a.job.action|capitalize }}{% if a.job.version %} to {{ a.job.version }}{% endif %}:
+{{ a.job.state }}</b> <span class="sub">{{ (a.job.finished or a.job.started)|when }}, {{ a.job.user }}</span>
+<ol>{% for s in a.job.steps %}<li>{{ s }}</li>{% endfor %}</ol>
+</section>
+{% endif %}
+
+<dl>
+<dt>Running version</dt><dd>{{ a.version or "unknown" }}</dd>
+{% if a.updatable %}
+<dt>Newest release</dt><dd>{% if a.latest %}{{ a.latest }} <span class="sub">checked {{ a.checked|when }}</span>{% else %}not checked yet{% endif %}</dd>
+{% endif %}
+{% for s in a.services %}
+<dt>{{ s.name }}</dt><dd>{{ s.state }}{% if s.health %}, {{ s.health }}{% endif %} <span class="sub">since {{ s.since|when }}</span></dd>
+{% endfor %}
+</dl>
+
+<div class="actions">
+{% if not busy %}
+{% if a.update_available %}<a class="button main" href="{{ url_for('confirm', name=a.name, action='update') }}">Update to {{ a.latest }}</a>{% endif %}
+{% if a.updatable %}<form method="post" action="{{ url_for('check', name=a.name) }}"><input type="hidden" name="csrf" value="{{ login.csrf }}"><button>Check for updates</button></form>{% endif %}
+<a class="button" href="{{ url_for('confirm', name=a.name, action='restart') }}">Restart</a>
+{% if a.previous %}<a class="button" href="{{ url_for('confirm', name=a.name, action='rollback') }}">Go back to {{ a.previous }}</a>{% endif %}
+{% endif %}
+<a class="button" href="{{ url_for('logs', name=a.name) }}">Logs</a>
+</div>
+{% endblock %}

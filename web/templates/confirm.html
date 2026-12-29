@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ a.title }}{% endblock %}
+{% block main %}
+{% if action == "update" %}
+<h1>Update {{ a.title }} to {{ a.latest }}?</h1>
+<p>{{ a.version or "An unknown version" }} is running now. The signature is checked first. If the new version doesn't start, the old one comes back by itself.</p>
+<p><a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">What's new in {{ a.latest }}</a></p>
+{% elif action == "rollback" %}
+<h1>Go back to {{ a.title }} {{ a.previous }}?</h1>
+<p>Only the program goes back. The data stays as it is now, so an older version may not understand data that {{ a.version }} has changed.</p>
+{% else %}
+<h1>Restart {{ a.title }}?</h1>
+<p>It will be gone for a few seconds.</p>
+{% endif %}
+<div class="actions">
+<form method="post" action="{{ url_for('act', name=a.name, action=action) }}">
+<input type="hidden" name="csrf" value="{{ login.csrf }}">
+{% if action == "update" %}<input type="hidden" name="version" value="{{ a.latest }}">{% endif %}
+<button class="main">{{ {"update": "Update", "rollback": "Go back", "restart": "Restart"}[action] }}</button>
+</form>
+<a class="button" href="{{ url_for('detail', name=a.name) }}">Cancel</a>
+</div>
+{% endblock %}
