@@ -1,5 +1,6 @@
 """Helper rules that need no Docker. Paths live under /root: only root may own them."""
 import http.server
+import json
 import os
 import shutil
 import tempfile
@@ -545,3 +546,144 @@ def test_health_address_accepts_a_redirect(helper, code, ok):
     helper.containers = lambda a: {"web": {"State": {"Status": "running"}}}
     assert (helper.unhealthy(app, {}) is None) is ok
     server.server_close()
+
+
+def watching(box, watch='image = "ghcr.io/bob/photos"', files=""):
+    f = config(box, f"{files}\n[apps.notes.watch]\n{watch}" if watch else files, update=False)
+    helper = h.Helper(h.Config(f))
+    return helper, helper.cfg.apps["notes"]
+
+
+def container(image, **labels):
+    return {"web": {"Config": {"Image": image, "Labels": labels}, "State": {"Status": "running"}}}
+
+
+@pytest.mark.parametrize("watched,tag,running,label,version", [
+    ("ghcr.io/bob/photos", "{version}", "ghcr.io/bob/photos:1.2.3", None, "1.2.3"),
+    ("ghcr.io/bob/photos", "v{version}", f"ghcr.io/bob/photos:v1.2.3@{D1}", None, "1.2.3"),
+    ("ghcr.io/bob/photos", "{version}", "ghcr.io/bob/photos:release", "v1.2.3", "1.2.3"),
+    ("ghcr.io/bob/photos", "{version}", "ghcr.io/bob/photos", None, "latest"),
+    ("ghcr.io/bob/photos", "{version}", "ghcr.io/bob/other:1.2.3", None, None),
+    ("docker.io/library/redis", "{version}", "redis:8.0.1", None, "8.0.1"),
+    ("docker.io/bob/photos", "{version}", "bob/photos:1.2-latest", None, "1.2-latest"),
+    ("localhost:5000/photos", "{version}", "localhost:5000/photos:1.0.0", None, "1.0.0")])
+def test_watched_version(box, watched, tag, running, label, version):
+    helper, app = watching(box, f'image = "{watched}"\nimage_tag = "{tag}"')
+    labels = {"org.opencontainers.image.version": label} if label else {}
+    assert helper.current(app, container(running, **labels), {}) == version
+
+
+@pytest.mark.parametrize("running,below,latest,hint", [
+    ("1.9.0", "", "2.1.0", True), ("2.1.0", "", "2.1.0", False), ("2.2.0", "", "2.1.0", False),
+    ("1.9.0", 'below = "2.0.0"', "1.10.0", True)])
+def test_hint_but_no_update(box, monkeypatch, running, below, latest, hint):
+    monkeypatch.setattr(h.Registry, "tags", lambda self: ["1.9.0", "1.10.0", "2.1.0", "3.0.0-rc1"])
+    monkeypatch.setattr(h.Registry, "digest", lambda self, tag: "sha256:" + tag)
+    helper, app = watching(box, f'image = "ghcr.io/bob/photos"\n{below}\n'
+                                'notes = "https://example.org/notes"')
+    helper.containers = lambda a: container(f"ghcr.io/bob/photos:{running}")
+    assert helper.handle({"op": "check", "app": "notes"})["latest"] == latest
+    st = helper.handle({"op": "status"})["apps"][0]
+    assert (st["newer_out"], st["update_available"], st["updatable"]) == (hint, False, False)
+    assert st["notes"] == "https://example.org/notes"
+    for op in ("update", "rollback"):
+        answer = helper.handle({"op": op, "app": "notes", "version": latest})
+        assert "not set up" in answer["error"]
+
+
+@pytest.mark.parametrize("digests,version,hint", [
+    (["x@sha256:1.9.0"], "1.9.0", True), (["x@sha256:2.1.0", "y@sha256:1.9.0"], "2.1.0", False),
+    (["x@sha256:old"], "latest", False), (None, "latest", False)])
+def test_floating_tag_is_recognised_by_its_digest(box, monkeypatch, digests, version, hint):
+    def digest(self, tag):
+        if tag == "1.10.0":
+            raise h.Refused("gone")
+        return "sha256:" + tag
+    monkeypatch.setattr(h.Registry, "tags", lambda self: ["1.9.0", "1.10.0", "2.1.0"])
+    monkeypatch.setattr(h.Registry, "digest", digest)
+    helper, app = watching(box)
+    running = container("ghcr.io/bob/photos:latest")
+    running["web"]["Image"] = "sha256:id"
+    helper.containers = lambda a: running
+    helper.run = lambda argv, *a, **k: json.dumps([{"RepoDigests": digests}])
+    helper.newest(app)
+    st = helper.status_one(app)
+    assert (st["version"], st["newer_out"], st["error"]) == (version, hint, None)
+
+
+@pytest.mark.parametrize("watch", [
+    'image = "bob/photos"', 'image = "ghcr.io/bob/photos:1"', 'notes = "https://example.org"',
+    'image = "ghcr.io/bob/photos"\nnotes = "javascript:alert(1)"',
+    'image = "ghcr.io/bob/photos"\nbelow = "3"', 'image = "ghcr.io/bob/photos"\nimage_tag = "x"',
+    'image = "ghcr.io/bob/photos"\nworkflow = "x"'])
+def test_bad_watch_is_refused(box, watch):
+    with pytest.raises(h.Refused):
+        watching(box, watch)
+
+
+def test_watch_and_update_together_are_refused(box):
+    with pytest.raises(h.Refused, match="either"):
+        h.Config(config(box, '[apps.notes.watch]\nimage = "ghcr.io/bob/photos"'))
+
+
+def test_daily_check_goes_on_after_an_error(box, monkeypatch):
+    helper, app = watching(box)
+    helper.cfg.apps = {"first": app, "second": app, "third": app}
+    seen = []
+
+    def newest(a, fresh):
+        seen.append(fresh)
+        raise [h.Refused("down"), ValueError("odd"), h.Refused("down")][len(seen) - 1]
+    helper.newest = newest
+
+    def sleep(seconds):
+        assert seconds >= 3600
+        raise Crash
+    monkeypatch.setattr(h.time, "sleep", sleep)
+    with pytest.raises(Crash):
+        helper.check_daily()
+    assert seen == [True] * 3
+
+
+def test_named_compose_files(box):
+    helper, app = watching(box, "", 'files = ["photos.yml", "extras.yml"]')
+    for name in ("photos.yml", "extras.yml"):
+        with pytest.raises(h.Refused, match="missing"):
+            helper.check_dir(app)
+        (box / "app" / name).write_text("services: {}\n")
+    (box / "app/.env").write_text("COMPOSE_FILE=photos.yml,extras.yml\nCOMPOSE_PATH_SEPARATOR=,\n")
+    calls = []
+    helper.run = lambda argv, *a, **k: calls.append((argv[1:], k["files"])) or ""
+    helper.compose(app, "ps")
+    named = ["-f", "photos.yml", "-f", "extras.yml"]
+    assert calls == [(["compose", *named, "ps"], named)]
+    (box / "app/.env").write_text("COMPOSE_ENV_FILES=/tmp/x\n")
+    with pytest.raises(h.Refused, match="COMPOSE_FILE or similar"):
+        helper.check_dir(app)
+    (box / "app/.env").unlink()
+    (box / "app/extras.yml").chmod(0o666)
+    with pytest.raises(h.Refused, match="writable"):
+        helper.check_dir(app)
+
+
+@pytest.mark.parametrize("files", [
+    '["../x.yml"]', '["/etc/x.yml"]', '["-x.yml"]', '["x"]', '"x.yml"'])
+def test_bad_file_names_are_refused(box, files):
+    with pytest.raises(h.Refused):
+        watching(box, "", f"files = {files}")
+
+
+def test_named_files_and_update_are_refused(box):
+    f = config(box)
+    f.write_text(f.read_text().replace('["web"]', '["web"]\nfiles = ["a.yml"]'))
+    with pytest.raises(h.Refused, match="together"):
+        h.Config(f)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_leftover_container_does_not_hide_the_running_one(box, helper, order):
+    both = [{"Id": s, "Config": {"Labels": {"com.docker.compose.service": "web"}},
+             "State": {"Status": s}} for s in ("running", "created")][::order]
+    helper.compose = lambda *a, **k: "a b"
+    helper.run = lambda *a, **k: json.dumps(both)
+    assert helper.containers(helper.cfg.apps["notes"])["web"]["Id"] == "running"

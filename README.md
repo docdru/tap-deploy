@@ -15,6 +15,8 @@ phone ── https ── reverse proxy ── web page ── Unix socket ─�
 - **Safety net:** the database files are copied first. If the new version doesn't start, the old one and its data come back, also after a crash or power cut in the middle.
 - **Go back:** returns to the version before, with today's data.
 - **Logs and restart** for any listed app, also ones without updates.
+- **Version hint** for apps that others build: the page shows when a new version is out, with a link to its release notes. A container on a tag like `latest` is recognised by its image digest. The update stays manual, since such apps often need their own steps or a matching database version.
+- **Daily check:** the helper asks the registries for new versions once a day and when it starts.
 
 ## What an attacker gets
 
@@ -29,10 +31,10 @@ phone ── https ── reverse proxy ── web page ── Unix socket ─�
 Logs can contain private data. List only apps whose logs you want on your phone. The helper never updates itself.
 
 ## Limits
-- One host, one admin group, stable versions only.
+- One host, one admin group, stable versions with three numbers only. The hint can't see whether the maker calls a version a beta, so check the release notes; `below` hides a whole series.
 - Database copies are for SQLite or other plain files. For a database server, leave `backup` out and dump it yourself.
 - Going back after a database change may not work; the copy from before each of the last five updates is in the state folder (`backups`). When a change is undone, the data it replaces is kept there too.
-- Compose files with `include` or `extends`, and `COMPOSE_FILE` in `.env`, are refused: the helper checks that only root can change the files it uses.
+- Compose files with `include` or `extends`, and `COMPOSE_FILE` in `.env`, are refused: the helper checks that only root can change the files it uses. An app without updates can name its compose files with `files`.
 - tap-deploy writes `compose.override.yml` next to your compose file to pin the image. It takes precedence over the image in the compose file.
 
 Setup: [docs/install.md](docs/install.md). Signing your app's releases: [docs/app-release.md](docs/app-release.md).

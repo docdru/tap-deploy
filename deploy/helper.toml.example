@@ -20,8 +20,15 @@ health_url = "http://127.0.0.1:8081/"  # optional, on top of the container's own
                                        # any answer below 400 is fine, also a redirect
 # starting_version = "1.2.3"           # only if the running image shows no version (":latest")
 
-# Restart and logs only
+# Someone else's app: restart, logs and a hint when a new version is out. You update it by hand.
 [apps.photos]
 title = "Photos"
 dir = "/opt/photos"
 services = ["server", "database"]
+# files = ["photos.yml", "extras.yml"] # only if the compose files have other names; in this order
+
+[apps.photos.watch]                    # optional; leave it out for restart and logs only
+image = "ghcr.io/bob/photos"           # with registry: docker.io/bob/photos, docker.io/library/redis
+# image_tag = "v{version}"             # only tags like this count, with three numbers
+# below = "3.0.0"                      # ignore this version and newer ones
+notes = "https://github.com/bob/photos/releases"
