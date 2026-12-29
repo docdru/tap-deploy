@@ -23,4 +23,11 @@ jobs:
         run: sudo /tmp/venv/bin/pytest -q -p no:cacheprovider
       - name: End to end with a real signed image
         run: sudo env "PATH=$PATH" python3 tests/e2e.py
+      - name: The helper as a real system service, killed in the middle of an update
+        run: sudo env "PATH=$PATH" python3 tests/on_host.py
+      - name: The cosign checksum in the install guide is right
+        run: |
+          sum=$(sha256sum "$(command -v cosign)" | cut -d' ' -f1)
+          echo "$sum"
+          grep -q "$sum" docs/install.md
       - run: docker build web

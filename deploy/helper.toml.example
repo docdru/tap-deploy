@@ -15,7 +15,9 @@ images = { notes = "ghcr.io/alice/notes" }
 # git_tag = "v{version}"
 # image_tag = "{version}"
 backup = ["data/notes.db"]             # SQLite files, relative to dir
-health_url = "http://127.0.0.1:8081/"  # optional, on top of the container's own health check
+health_url = "http://127.0.0.1:8081/"  # optional, on top of the container's own health check;
+                                       # any answer below 400 is fine, also a redirect
+# starting_version = "1.2.3"           # only if the running image shows no version (":latest")
 
 # Restart and logs only
 [apps.photos]

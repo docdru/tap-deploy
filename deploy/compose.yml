@@ -1,7 +1,8 @@
 services:
   tap-deploy:
     container_name: 'tap-deploy'
-    image: 'ghcr.io/OWNER/tap-deploy:1.0.0'
+    # digest from the cosign command in docs/install.md, step 4
+    image: 'ghcr.io/OWNER/tap-deploy@sha256:DIGEST'
     restart: 'unless-stopped'
     user: '8010:8010'
     read_only: true
