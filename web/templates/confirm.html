@@ -7,7 +7,8 @@
 <p><a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">What's new in {{ a.latest }}</a></p>
 {% elif action == "rollback" %}
 <h1>Go back to {{ a.title }} {{ a.previous }}?</h1>
-<p>Only the program goes back. The data stays as it is now, so an older version may not understand data that {{ a.version }} has changed.</p>
+{% if a.interrupted %}<p>This undoes the interrupted change. If a copy of the data was made before it, that copy comes back too.</p>
+{% else %}<p>Only the program goes back. The data stays as it is now, so an older version may not understand data that {{ a.version }} has changed.</p>{% endif %}
 {% else %}
 <h1>Restart {{ a.title }}?</h1>
 <p>It will be gone for a few seconds.</p>

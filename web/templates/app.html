@@ -4,7 +4,9 @@
 {% block main %}
 <h1>{{ a.title }} {{ state(a) }}</h1>
 {% if a.error %}<p class="note bad">{{ a.error }}</p>{% endif %}
-{% if a.interrupted %}<p class="note bad">The last change was interrupted. Check that the app works, then update or go back.</p>{% endif %}
+{% if a.interrupted %}<p class="note bad">The last change was interrupted and could not be finished or undone. Go back to {{ a.previous }} to repair it.</p>{% endif %}
+
+{% if a.updatable and a.version_unknown and not a.error %}<p class="note wait">Updates are off: the running version can't be read. Set <code>starting_version</code> for this app in the helper config.</p>{% endif %}
 
 {% if a.job %}
 <section class="note {{ {'done': 'ok', 'failed': 'bad'}.get(a.job.state, 'wait') }}">

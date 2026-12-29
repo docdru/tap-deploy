@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -50,7 +51,15 @@ OVERRIDE_MARK = "# Written by tap-deploy. Do not edit: the next update replaces 
 MAX_REQUEST = 4096
 MAX_LOG_BYTES = 512 * 1024
 MAX_LOG_LINES = 1000
-KEEP_BACKUPS = 5
+KEEP_UPDATES = 5            # updates whose database copies are kept
+KEEP_ROLLBACKS = 2
+KEEP_UNDONE = 3             # data replaced by an older copy when a change was undone
+CHANGES_PER_HOUR = {"restart": 10, "update": 5, "rollback": 3}
+# Compose files may only be the ones we check. A plain text search is enough: the files
+# are root's own, so this catches mistakes, not tricks.
+PULLS_IN_FILES = re.compile(
+    r"""^[^#\n]*?(?<![\w./-])(include|extends)["']?\s*:(?=[\s\[{]|$)""", re.M)
+ENV_MOVES_FILES = re.compile(r"^\s*(export\s+)?COMPOSE_(FILE|PATH_SEPARATOR|ENV_FILES)\b", re.M)
 CHECK_CACHE = 60
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -103,7 +112,7 @@ class App:
         if not self.updatable:
             return
         unknown = set(up) - {"workflow", "images", "git_tag", "image_tag", "backup",
-                             "health_timeout", "health_url"}
+                             "health_timeout", "health_url", "starting_version"}
         need(not unknown, f"unknown update settings {sorted(unknown)}")
         self.workflow = up.get("workflow", "")
         need(WORKFLOW_RE.fullmatch(self.workflow),
@@ -132,6 +141,9 @@ class App:
         need(self.health_url is None
              or re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}/\S*", str(self.health_url)),
              "'health_url' must start with http://127.0.0.1:<port>/")
+        self.starting_version = up.get("starting_version")
+        need(self.starting_version is None or parse_version(self.starting_version),
+             "'starting_version' must look like 1.2.3")
 
     @property
     def repo(self):
@@ -178,7 +190,9 @@ _opener = urllib.request.build_opener(_NoRedirect)
 
 
 def parse_version(text):
-    return tuple(int(x) for x in text.split(".")) if VERSION_RE.fullmatch(text or "") else None
+    if not isinstance(text, str) or not VERSION_RE.fullmatch(text):
+        return None
+    return tuple(int(x) for x in text.split("."))
 
 
 class Registry:
@@ -274,35 +288,52 @@ def write_atomic(path, text, mode=0o600):
         raise
 
 
-def app_file(app, rel):
-    """A plain file below the app's folder. The app's container may own that folder,
-    so links that would lead root elsewhere are refused. Call only while it is stopped."""
-    path = app.dir / rel
-    if os.path.realpath(path.parent) != str(path.parent):
-        raise Refused(f"backup path {rel} goes through a symbolic link")
+def open_dir(app, rel):
+    """Open the folder of rel below the app's folder, one step at a time and never through
+    a link. The app's container may own these folders and plant links for root to follow."""
+    fd = os.open(app.dir, os.O_RDONLY | os.O_DIRECTORY)
+    for part in Path(rel).parent.parts:
+        try:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+        except OSError:
+            raise Refused(f"backup path {rel}: {part} is not a plain folder") from None
+        finally:
+            os.close(fd)
+        fd = nxt
+    return fd
+
+
+def open_plain(dir_fd, name):
+    """Open a plain file for reading, or None if there is none. O_NONBLOCK: a named pipe
+    must not hang us. The checks are on the opened file, so swapping it later is useless."""
     try:
-        st = os.lstat(path)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except FileNotFoundError:
-        return path, None
+        return None
+    except OSError:
+        raise Refused(f"backup file {name} is not a plain file") from None
+    st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise Refused(f"backup path {rel} is not a plain file")
-    return path, st
+        os.close(fd)
+        raise Refused(f"backup file {name} is not a plain file")
+    return fd
 
 
-def copy_file(src, dst, st):
-    """Copy via a new file next to dst, keeping owner and mode; never follows links."""
-    fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-    fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=".tap-deploy-")
+def copy_to(fd_in, dir_fd, name):
+    """Copy an open file to name in dir_fd through a new file, keeping owner and mode."""
+    tmp = f".tap-deploy-{secrets.token_hex(8)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     try:
         with os.fdopen(fd_in, "rb") as fin, os.fdopen(fd, "wb") as fout:
             shutil.copyfileobj(fin, fout, 1 << 20)
+            st = os.fstat(fin.fileno())
             os.fchown(fout.fileno(), st.st_uid, st.st_gid)
             os.fchmod(fout.fileno(), stat.S_IMODE(st.st_mode))
             fout.flush()
             os.fsync(fout.fileno())
-        os.replace(tmp, dst)
+        os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     except BaseException:
-        os.unlink(tmp)
+        os.unlink(tmp, dir_fd=dir_fd)
         raise
 
 
@@ -328,9 +359,12 @@ class Helper:
     def __init__(self, config):
         self.cfg = config
         self.lock = threading.Lock()      # one change at a time, over all apps
-        self.jobs, self.latest = {}, {}
+        self.jobs, self.latest, self.recent = {}, {}, {}
         self.check_locks = {n: threading.Lock() for n in config.apps}
-        config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for p in [*reversed(config.state_dir.parents), config.state_dir]:
+            if not p.exists():          # chmod, since a default ACL can override the mode
+                p.mkdir()
+                p.chmod(0o700 if p == config.state_dir else 0o755)
         only_root_writes(config.state_dir)
         for sub in ("backups", "cosign", "apps"):
             (config.state_dir / sub).mkdir(exist_ok=True, mode=0o700)
@@ -353,9 +387,19 @@ class Helper:
         out = p.stdout[-limit:] if limit else p.stdout
         if check and p.returncode:
             err = p.stderr.decode(errors="replace").strip()[-600:]
+            if argv[1] == "compose" and not self.config_ok(cwd):
+                # Compose quotes the bad line, which may hold a password.
+                raise Refused(f"Compose can't read the files in {cwd}. For the reason, run "
+                              "there as root: docker compose config -q")
             LOG.error("%s failed (%s): %s", argv, p.returncode, err)
             raise Refused(f"{Path(argv[0]).name} {argv[1]} failed: {err}")
         return out.decode(errors="replace")
+
+    def config_ok(self, cwd):
+        return subprocess.run([self.cfg.docker, "compose", "config", "-q"], cwd=cwd,
+                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/"},
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=60).returncode == 0
 
     def compose(self, app, *args, timeout=120, **kw):
         self.check_dir(app)
@@ -369,6 +413,14 @@ class Helper:
         over = [app.dir / f for f in OVERRIDE_FILES if os.path.lexists(app.dir / f)]
         for f in base + over + [p for p in [app.dir / ".env"] if os.path.lexists(p)]:
             only_root_writes(f)
+            text = f.read_text(errors="replace")
+            if f.name == ".env":
+                if ENV_MOVES_FILES.search(text):
+                    raise Refused(f"{f} sets COMPOSE_FILE or similar; tap-deploy needs the "
+                                  "standard file names")
+            elif m := PULLS_IN_FILES.search(text):
+                raise Refused(f"{f} uses '{m[1]}', which tap-deploy doesn't support: it "
+                              "couldn't check who may change the other file")
         if app.updatable:
             for f in over:
                 if f.name != OVERRIDE or not f.read_text().startswith(OVERRIDE_MARK):
@@ -415,7 +467,13 @@ class Helper:
         for v in (label, tag):
             if v and parse_version(v.removeprefix("v")):
                 return v.removeprefix("v")
-        return tag
+        return getattr(app, "starting_version", None) or tag
+
+    @staticmethod
+    def newer(version, running, state):
+        """Newer than what runs, and not older than anything ever installed here."""
+        v, run = parse_version(version), parse_version(running)
+        return run is not None and v > run and v >= (parse_version(state.get("highest")) or v)
 
     # -- read-only operations
 
@@ -427,7 +485,8 @@ class Helper:
              "job": job.public() if job else None,
              "latest": latest and latest["version"], "checked": latest and latest["at"],
              "repo": app.repo if app.updatable else None, "release_tag": None,
-             "update_available": False, "previous": None, "interrupted": False}
+             "update_available": False, "previous": None, "interrupted": False,
+             "version_unknown": False}
         try:
             state = self.load(app)
             cs = self.containers(app)
@@ -440,13 +499,15 @@ class Helper:
                     "since": st.get("StartedAt"), "image": c["Config"]["Image"] if c else None})
             d["version"] = self.current(app, cs, state)
             if app.updatable:
-                d["previous"] = (state.get("previous") or {}).get("version")
-                d["interrupted"] = bool(state.get("pending")) and not (
-                    job and job.state == "running")
+                pending = state.get("pending")
+                back_to = pending["old"] if pending else state.get("previous")
+                d["previous"] = (back_to or {}).get("version")
+                d["interrupted"] = bool(pending) and not (job and job.state == "running")
+                d["version_unknown"] = parse_version(d["version"]) is None
                 if latest:
                     d["release_tag"] = app.git_tag.replace("{version}", latest["version"])
-                    cur = parse_version(d["version"])
-                    d["update_available"] = cur is None or parse_version(latest["version"]) > cur
+                    d["update_available"] = not pending and self.newer(
+                        latest["version"], d["version"], state)
         except Refused as e:
             d["error"] = str(e)
         return d
@@ -503,8 +564,16 @@ class Helper:
         return app
 
     def start(self, app, job, work):
+        """Run a change in the background. The hourly limit holds even if the web page is
+        taken over, since the web page's own checks would be gone then."""
         if not self.lock.acquire(blocking=False):
             raise Refused("another change is still running")
+        now, key = time.monotonic(), (app.name, job.action)
+        recent = [t for t in self.recent.get(key, []) if now - t < 3600]
+        if len(recent) >= CHANGES_PER_HOUR[job.action]:
+            self.lock.release()
+            raise Refused(f"too many changes of this kind ({job.action}) in the last hour")
+        self.recent[key] = [*recent, now]
         LOG.info("user %s starts %s of %s %s", job.user, job.action, app.name, job.version or "")
         self.jobs[app.name] = job
 
@@ -536,6 +605,8 @@ class Helper:
 
     def op_restart(self, req):
         app = self.app(req)
+        if app.updatable and self.load(app).get("pending"):
+            raise Refused("the last change was interrupted; go back first")
         job = Job("restart", self.user(req))
 
         def work():
@@ -560,7 +631,11 @@ class Helper:
     def verify(self, app, image, digest, version):
         argv = [self.cfg.cosign, "verify", f"{image}@{digest}",
                 "--certificate-identity", app.identity(version),
-                "--certificate-oidc-issuer", GITHUB_ISSUER, "--output", "json"]
+                "--certificate-oidc-issuer", GITHUB_ISSUER,
+                # The identity names the workflow file. These name who ran it, and why.
+                "--certificate-github-workflow-repository", app.repo,
+                "--certificate-github-workflow-trigger", "push",
+                "--output", "json"]
         if self.cfg.trusted_root:
             argv += ["--trusted-root", self.cfg.trusted_root]
         out = self.run(argv, 120)
@@ -590,14 +665,16 @@ class Helper:
             if known:
                 pins[svc] = f"{image}@{known[0].split('@')[1]}"
             else:
-                local = f"tap-deploy-previous/{app.name}-{svc.lower()}:{c['Image'][7:19]}"
+                local = f"tap-deploy-previous/{app.name}-{svc.lower()}:{c['Image'].split(':')[-1]}"
                 self.run([self.cfg.docker, "image", "tag", c["Image"], local], 30)
                 pins[svc] = local
         return pins
 
     def up(self, app):
+        """Start all listed services, the same ones that a change stops. One `up` keeps their
+        order; `start` would run old containers on restored data."""
         self.compose(app, "up", "-d", "--no-build", "--no-deps", "--pull", "never",
-                     *app.images, timeout=300)
+                     *app.services, timeout=300)
 
     def wait_healthy(self, app, pins):
         deadline, good_since = time.monotonic() + app.health_timeout, None
@@ -613,18 +690,30 @@ class Helper:
             time.sleep(1)
         raise Refused(f"the new version didn't start properly: {why}")
 
+    def check_others(self, app, cs):
+        """A service that a change doesn't replace, but that is broken already, would make both
+        the change and its undoing fail. So find out before anything is stopped."""
+        for svc in app.services:
+            if svc in app.images:
+                continue
+            st = cs[svc]["State"] if svc in cs else {"Status": "missing"}
+            health = (st.get("Health") or {}).get("Status", "healthy")
+            if st["Status"] != "running" or health != "healthy":
+                state = health if st["Status"] == "running" else st["Status"]
+                raise Refused(f"{svc} is {state}. Repair it on the server first. Nothing changed.")
+
     def unhealthy(self, app, pins):
         cs = self.containers(app)
-        for svc, ref in pins.items():
-            c = cs.get(svc)
+        for svc in app.services:
+            c, ref = cs.get(svc), pins.get(svc)
             if not c:
                 return f"{svc} has no container"
-            if c["Config"]["Image"] != ref:
+            if ref and c["Config"]["Image"] != ref:
                 return f"{svc} runs a different image"
             st = c["State"]
             if st["Status"] != "running":
                 return f"{svc} is {st['Status']}"
-            if c.get("RestartCount"):
+            if ref and c.get("RestartCount"):       # others may have old restarts to their name
                 return f"{svc} keeps restarting"
             health = (st.get("Health") or {}).get("Status", "healthy")
             if health != "healthy":
@@ -633,45 +722,83 @@ class Helper:
             try:
                 with _opener.open(app.health_url, timeout=5):
                     pass
+            except urllib.error.HTTPError as e:
+                if e.code >= 400:       # a redirect, such as to a login page, is an answer
+                    return f"health address: {e}"
             except (OSError, ValueError) as e:
                 return f"health address: {e}"
         return None
 
-    def make_backup(self, app, label):
+    def make_backup(self, app, kind, label):
         """Copy the databases while the app is stopped, with their write-ahead logs."""
-        if not app.backup:
-            return None
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        root = self.cfg.state_dir / "backups" / app.name
-        root.mkdir(exist_ok=True, mode=0o700)
+        root = self.cfg.state_dir / "backups" / app.name / kind / label
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
         partial = Path(tempfile.mkdtemp(dir=root, prefix=".partial-"))
         try:
-            for i, rel in enumerate(app.backup):
-                path, st = app_file(app, rel)
-                if st is None:
-                    raise Refused(f"backup path {rel} doesn't exist")
-                for suffix in ("", "-wal", "-shm"):
-                    src, st = app_file(app, rel + suffix)
-                    if st:
-                        copy_file(src, partial / f"{i}{suffix}", st)
-            dest = root / f"{stamp}-{label}"
+            out = os.open(partial, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for i, rel in enumerate(app.backup):
+                    folder, name = open_dir(app, rel), Path(rel).name
+                    try:
+                        for suffix in ("", "-wal", "-shm"):
+                            fd = open_plain(folder, name + suffix)
+                            if fd is not None:
+                                copy_to(fd, out, f"{i}{suffix}")
+                            elif not suffix:
+                                raise Refused(f"backup path {rel} doesn't exist")
+                    finally:
+                        os.close(folder)
+            finally:
+                os.close(out)
+            dest = root / datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             os.replace(partial, dest)
+            return dest
         except BaseException:
             shutil.rmtree(partial, ignore_errors=True)
             raise
-        for old in sorted(p for p in root.iterdir() if p.name[0] != ".")[:-KEEP_BACKUPS]:
-            shutil.rmtree(old)
-        return dest
+
+    def prune_backups(self, app):
+        """Per update (old-to-new) keep the first and the last copy, so that switching back
+        and forth can't push out the copy from before the update. Rollbacks are apart."""
+        root = self.cfg.state_dir / "backups" / app.name
+
+        def copies(folder):
+            return sorted(p for p in folder.iterdir() if p.name[0] != ".")
+        for kind, keep in (("update", KEEP_UPDATES), ("rollback", KEEP_ROLLBACKS),
+                           ("undone", KEEP_UNDONE)):
+            if not (root / kind).is_dir():
+                continue
+            changes = []
+            for change in (root / kind).iterdir():
+                found = copies(change)
+                for p in found[1:-1]:
+                    shutil.rmtree(p)
+                if found:
+                    changes.append((found[0].name, change))
+                else:
+                    shutil.rmtree(change)
+            for _, change in sorted(changes)[:-keep]:
+                shutil.rmtree(change)
 
     def restore_backup(self, app, backup):
-        for i, rel in enumerate(app.backup):
-            for suffix in ("", "-wal", "-shm"):
-                dst, _ = app_file(app, rel + suffix)
-                src = backup / f"{i}{suffix}"
-                if src.exists():
-                    copy_file(src, dst, os.lstat(src))
-                elif dst.exists():
-                    dst.unlink()
+        src = os.open(backup, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for i, rel in enumerate(app.backup):
+                folder, name = open_dir(app, rel), Path(rel).name
+                try:
+                    for suffix in ("", "-wal", "-shm"):
+                        fd = open_plain(src, f"{i}{suffix}")
+                        if fd is not None:
+                            copy_to(fd, folder, name + suffix)
+                        elif suffix:
+                            try:
+                                os.unlink(name + suffix, dir_fd=folder)
+                            except FileNotFoundError:
+                                pass
+                finally:
+                    os.close(folder)
+        finally:
+            os.close(src)
 
     def update(self, app, version, job):
         job.step("Looking for the newest release")
@@ -680,9 +807,16 @@ class Helper:
             raise Refused(f"{version} is not the newest release ({newest} is). Nothing changed.")
         self.check_dir(app)
         state, cs = self.load(app), self.containers(app)
+        if state.get("pending"):
+            raise Refused("the last change was interrupted; go back first. Nothing changed.")
+        self.check_others(app, cs)
         running = self.current(app, cs, state)
-        if parse_version(running) and parse_version(running) >= parse_version(version):
-            raise Refused(f"{running} is already running. Nothing changed.")
+        if parse_version(running) is None:
+            raise Refused("can't tell which version is running, so this could be an older one. "
+                          "Set starting_version in the helper config. Nothing changed.")
+        if not self.newer(version, running, state):
+            raise Refused(f"{version} is not newer than what runs or ran here ({running}, "
+                          f"highest {state.get('highest', running)}). Nothing changed.")
 
         pins = {}
         for svc, image in app.images.items():
@@ -699,35 +833,42 @@ class Helper:
             self.run([self.cfg.docker, "pull", "-q", ref], 900)
 
         old = {"version": running, "pins": self.running_pins(app, cs)}
-        self.swap(app, job, state, old, {"version": version, "pins": pins}, keep_data=False)
+        self.swap(app, job, state, old, {"version": version, "pins": pins})
 
     def rollback(self, app, job):
         state = self.load(app)
+        if state.get("pending"):
+            job.version = state["pending"]["old"]["version"]
+            self.bring_back(app, job, state)
+            return
         target = state.get("previous")
         if not target:
             raise Refused("there is no earlier version to go back to")
         job.version = target["version"]
+        self.check_others(app, self.containers(app))
         for ref in target["pins"].values():
             if "@" in ref:      # verified when installed; the digest fixes the content
                 job.step("Making sure the image is there")
                 self.run([self.cfg.docker, "pull", "-q", ref], 900)
         cs = self.containers(app)
         old = {"version": self.current(app, cs, state), "pins": self.running_pins(app, cs)}
-        self.swap(app, job, state, old, target, keep_data=True)
+        self.swap(app, job, state, old, target)
 
-    def swap(self, app, job, state, old, new, keep_data):
-        """Replace old with new. On any failure bring old back. keep_data: don't put the
-        database copy back, because the admin asked for old code with today's data."""
-        state = {k: v for k, v in state.items() if k != "pending"}
-        self.save(app, state | {"pending": {"old": old, "new": new}})
-        override = app.dir / OVERRIDE
-        before = override.read_text() if override.exists() else None
-        backup = None
+    def swap(self, app, job, state, old, new):
+        """Replace old with new, and bring old back if anything fails. The plan is on disk
+        before each step, so that recover() can finish or undo it after a crash."""
+        plan = {"action": job.action, "old": old, "new": new, "phase": "preparing",
+                "backup": None}
+        state["pending"] = plan
+        self.save(app, state)
         try:
             if app.backup:
                 job.step("Stopping the app and copying its database")
-                self.compose(app, "stop", *app.images, timeout=180)
-                backup = self.make_backup(app, old["version"] or "unknown")
+                self.compose(app, "stop", *app.services, timeout=180)
+                plan["backup"] = str(self.make_backup(
+                    app, job.action, f"{old['version'] or 'unknown'}-to-{new['version']}"))
+            plan["phase"] = "starting"
+            self.save(app, state)
             job.step(f"Starting {new['version']}")
             self.pin(app, new["pins"])
             self.up(app)
@@ -736,19 +877,95 @@ class Helper:
             if not isinstance(e, Refused):
                 LOG.exception("swap failed")
             job.step(f"Failed: {e if isinstance(e, Refused) else 'internal error'}")
-            job.step(f"Going back to {old['version']}")
-            self.compose(app, "stop", *app.images, timeout=180)
-            if backup:
-                self.restore_backup(app, backup)
-            self.pin(app, old["pins"])
-            self.up(app)
-            self.wait_healthy(app, old["pins"])
-            if before is None and not state.get("current"):
-                state = state | {"current": old}
+            self.bring_back(app, job, state)
+            raise Refused("The change was undone") from None
+        self.commit(app, job, state)
+
+    def commit(self, app, job, state):
+        plan = state.pop("pending")
+        state["current"], state["previous"] = plan["new"], plan["old"]
+        known = [v for v in (state.get("highest"), plan["old"]["version"], plan["new"]["version"])
+                 if parse_version(v)]
+        state["highest"] = max(known, key=parse_version)
+        self.save(app, state)
+        self.prune_backups(app)
+        job.step(f"{plan['new']['version']} is running")
+
+    def bring_back(self, app, job, state):
+        """Undo a change that is still pending. If this fails too, it stays pending."""
+        plan = state["pending"]
+        old = plan["old"]
+        plan["phase"], backup = "undoing", plan["backup"]
+        self.save(app, state)
+        job.step(f"Going back to {old['version']}")
+        self.compose(app, "stop", *app.services, timeout=180)
+        if backup:
+            try:
+                kept = self.make_backup(
+                    app, "undone", f"{old['version'] or 'unknown'}-to-{plan['new']['version']}")
+                job.step(f"Kept the data as it was until now in {kept}")
+            except Refused as e:        # the failed version removed or replaced the file
+                job.step(f"No copy of the data as it was until now: {e}")
+            self.restore_backup(app, Path(backup))
+            plan["backup"] = None       # never restore it again over newer data
             self.save(app, state)
-            raise Refused(f"{old['version']} is running again") from None
-        self.save(app, {"current": new, "previous": old})
-        job.step(f"{new['version']} is running")
+        self.pin(app, old["pins"])
+        self.up(app)
+        self.wait_healthy(app, old["pins"])
+        del state["pending"]
+        state["current"] = old
+        self.save(app, state)
+        if backup:                      # the same data is live again
+            shutil.rmtree(backup, ignore_errors=True)
+            self.prune_backups(app)
+        job.step(f"{old['version']} is running again")
+
+    def recover(self):
+        """After a crash or power cut: if the new version may have been in use, start it and
+        keep it if it is healthy, so that no new data is lost. Otherwise bring the old one back."""
+        for partial in (self.cfg.state_dir / "backups").glob("*/*/*/.partial-*"):
+            shutil.rmtree(partial, ignore_errors=True)
+        for app in self.cfg.apps.values():
+            if not app.updatable:
+                continue
+            job = Job("recovery", "tap-deploy")
+            try:
+                state = self.load(app)
+                plan = state.get("pending")
+                if not plan:
+                    continue
+                self.jobs[app.name], job.version = job, plan["new"]["version"]
+                job.step(f"The {plan['action']} to {job.version} was interrupted")
+                try:
+                    if plan["phase"] != "starting":
+                        raise Refused("The new version was not in use yet")
+                    job.step(f"Starting {job.version}")
+                    self.pin(app, plan["new"]["pins"])
+                    self.up(app)
+                    self.wait_healthy(app, plan["new"]["pins"])
+                except Refused as e:
+                    job.step(str(e))
+                    self.bring_back(app, job, state)
+                else:
+                    self.commit(app, job, state)
+                job.state = "done"
+            except Exception as e:  # noqa: BLE001
+                LOG.exception("recovery of %s failed", app.name)
+                self.jobs[app.name] = job
+                job.step(str(e) if isinstance(e, Refused) else "internal error, see the journal")
+                job.state = "failed"
+            finally:
+                job.finished = time.time()
+
+    def start_recovery(self):
+        self.lock.acquire()             # no other change before this is done
+
+        def body():
+            try:
+                self.recover()
+            finally:
+                self.lock.release()
+        threading.Thread(target=body).start()
 
     # -- requests
 
@@ -842,6 +1059,7 @@ def main(argv):
         return 1
     # Stop taking requests on SIGTERM, but let a running update finish (job threads are joined).
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    helper.start_recovery()
     LOG.info("listening on %s for %d apps", helper.cfg.socket, len(helper.cfg.apps))
     server.serve_forever()
     return 0

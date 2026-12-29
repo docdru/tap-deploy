@@ -52,7 +52,8 @@ class FakeHelper:
                               "since": "2026-01-02T03:04:05.123456789Z", "image": "x"}],
                 "version": "1.0.0", "latest": "1.1.0", "checked": 1.0, "job": None,
                 "repo": "alice/notes", "release_tag": "v1.1.0", "update_available": True,
-                "previous": "0.9.0", "interrupted": False}]}
+                "previous": "0.9.0", "interrupted": False,
+                "version_unknown": False}]}
         if req["op"] == "logs":
             return {"text": "one\n\x1b[31m<script>alert(1)</script>\n"}
         return {"started": True}
