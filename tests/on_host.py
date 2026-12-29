@@ -43,7 +43,9 @@ def status():
 
 
 def finished():
+    end = time.time() + 180
     while not (s := status())["job"] or s["job"]["state"] == "running":
+        assert time.time() < end, s
         time.sleep(0.5)
     print(json.dumps(s["job"], indent=1))
     return s
@@ -52,6 +54,8 @@ def finished():
 def main():
     os.chown("/opt", 0, 0)
     os.chmod("/opt", 0o755)     # noqa: S103
+    if "system.posix_acl_default" in os.listxattr("/opt"):      # GitHub's runners have one
+        os.removexattr("/opt", "system.posix_acl_default")
     (APP / "data").mkdir(parents=True)
     (APP / "data/app.db").write_text("original")
     os.chown(APP / "data", 1234, 1234)

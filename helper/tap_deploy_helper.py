@@ -360,7 +360,10 @@ class Helper:
         self.lock = threading.Lock()      # one change at a time, over all apps
         self.jobs, self.latest, self.recent = {}, {}, {}
         self.check_locks = {n: threading.Lock() for n in config.apps}
-        config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for p in [*reversed(config.state_dir.parents), config.state_dir]:
+            if not p.exists():          # chmod, since a default ACL can override the mode
+                p.mkdir()
+                p.chmod(0o700 if p == config.state_dir else 0o755)
         only_root_writes(config.state_dir)
         for sub in ("backups", "cosign", "apps"):
             (config.state_dir / sub).mkdir(exist_ok=True, mode=0o700)

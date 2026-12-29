@@ -6,7 +6,7 @@ Placeholders: `updates.example.org` (this page), `auth.example.org` (Authelia), 
 ```bash
 cd "$(mktemp -d)"
 curl -fLO https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
-echo "COSIGN_SHA256  cosign-linux-amd64" | sha256sum -c && install -m 755 cosign-linux-amd64 /usr/local/bin/cosign
+echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign-linux-amd64" | sha256sum -c && install -m 755 cosign-linux-amd64 /usr/local/bin/cosign
 ```
 It must print `cosign-linux-amd64: OK`. This checksum is for x86-64 and is compared in this repo's CI with the binary that Sigstore's own installer verifies.
 
