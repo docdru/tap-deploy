@@ -1,0 +1,16 @@
+services:
+  tap-deploy:
+    container_name: 'tap-deploy'
+    image: 'ghcr.io/OWNER/tap-deploy:1.0.0'
+    restart: 'unless-stopped'
+    user: '8010:8010'
+    read_only: true
+    cap_drop: ['ALL']
+    security_opt: ['no-new-privileges:true']
+    mem_limit: '256m'
+    pids_limit: 100
+    ports:
+      - '127.0.0.1:8095:8000'
+    volumes:
+      - './config:/config:ro'
+      - '/run/tap-deploy:/run/tap-deploy'

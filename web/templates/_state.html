@@ -1,0 +1,11 @@
+{% macro state(a) %}
+{% set ns = namespace(cls="ok", text="running") %}
+{% for s in a.services %}
+{% if s.state != "running" %}{% set ns.cls = "bad" %}{% set ns.text = s.name ~ " is " ~ s.state %}
+{% elif s.health == "unhealthy" %}{% set ns.cls = "bad" %}{% set ns.text = s.name ~ " is unhealthy" %}
+{% elif s.health == "starting" and ns.cls == "ok" %}{% set ns.cls = "wait" %}{% set ns.text = "starting" %}{% endif %}
+{% endfor %}
+{% if a.error %}{% set ns.cls = "bad" %}{% set ns.text = "problem" %}{% endif %}
+{% if a.job and a.job.state == "running" %}{% set ns.cls = "wait" %}{% set ns.text = a.job.action ~ " in progress" %}{% endif %}
+<span class="state {{ ns.cls }}">{{ ns.text }}</span>
+{% endmacro %}

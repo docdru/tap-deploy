@@ -1,0 +1,24 @@
+[helper]
+web_uid = 8010
+state_dir = "/opt/tap-deploy/state"        # database copies go here: keep it on the encrypted disk
+# docker_config = "/root/.docker"      # only for private images
+
+# Everything: updates, restart, logs
+[apps.notes]
+title = "Notes"
+dir = "/opt/notes"                     # folder with the compose file
+services = ["notes"]                   # service names from the compose file
+
+[apps.notes.update]
+workflow = "alice/notes/.github/workflows/release.yml"   # the only accepted signer
+images = { notes = "ghcr.io/alice/notes" }
+# git_tag = "v{version}"
+# image_tag = "{version}"
+backup = ["data/notes.db"]             # SQLite files, relative to dir
+health_url = "http://127.0.0.1:8081/"  # optional, on top of the container's own health check
+
+# Restart and logs only
+[apps.photos]
+title = "Photos"
+dir = "/opt/photos"
+services = ["server", "database"]
