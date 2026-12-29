@@ -7,6 +7,7 @@ What matters:
 - **Image tag:** `1.2.3`, without the `v`. Other schemes work with `git_tag` and `image_tag` in the helper config.
 - **Permissions:** `packages: write` and `id-token: write`, for the release job only.
 - **Not callable:** no `workflow_call` in the release workflow. Its signature would name your workflow even when another repo runs it. tap-deploy also checks the repo and the trigger, and refuses such a run.
+- **Release notes:** tap-deploy shows the text of the GitHub release for the tag. The `notes` job in the template creates that release from the titles of the merged pull requests; edit the text on GitHub whenever you like. It is public, and it is a job of its own because it may write to the repo and so must not be able to sign.
 - **Several images per app:** build and sign each in the same workflow, all with the same version. The signature doesn't say which of these images is which, so a hostile registry could swap them; the health check would then most likely undo the update.
 - **Compose file:** no `include` or `extends`, and no `COMPOSE_FILE` in `.env`.
 

@@ -11,6 +11,7 @@ phone ── https ── reverse proxy ── web page ── Unix socket ─�
 ## What it does
 - **Login:** OpenID Connect (made for [Authelia](https://www.authelia.com)), one admin group, second factor required. Changes need the password entered in the last 10 minutes (Authelia 4.39 asks for the second factor only when its own session starts).
 - **Update:** installs only the newest `x.y.z` release, and only if the app's own GitHub release workflow signed exactly that version. The image is pinned by digest.
+- **Release notes:** shown before you confirm an update, for every version since the running one. The web page reads them from the app's public GitHub repo without a login and shows them as plain text. They are not signed, and updates work without them.
 - **Safety net:** the database files are copied first. If the new version doesn't start, the old one and its data come back, also after a crash or power cut in the middle.
 - **Go back:** returns to the version before, with today's data.
 - **Logs and restart** for any listed app, also ones without updates.

@@ -9,4 +9,5 @@
 </a></li>
 {% endfor %}
 </ul>
-{% endblock %}
+{% if links %}<nav>{% for l in links %}<a href="{{ l.url }}" rel="noreferrer">{{ l.title }}</a>{% endfor %}</nav>
+{% endif %}{% endblock %}
