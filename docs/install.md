@@ -1,53 +1,45 @@
 # Installing tap-deploy
 
-Placeholders: `updates.example.org` (this page), `auth.example.org` (Authelia), `OWNER` (this repo's owner). Commands run as root on the server. Tested pieces: Python 3.11 or newer, Docker with Compose v2, nginx, Authelia 4.39.
+Placeholders: `updates.example.org` (this page), `auth.example.org` (Authelia), `OWNER` (this repo's owner). Commands run as root on the server. Needs Docker with Compose v2 on x86-64, nginx and Authelia (tested with 4.39).
 
-## 1. cosign
+## 1. Files
+Everything lives in `/opt/tap-deploy`. Set the owner and the version you install, and keep this shell open for step 2:
 ```bash
-cd "$(mktemp -d)"
-curl -fLO https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
-echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign-linux-amd64" | sha256sum -c && install -m 755 cosign-linux-amd64 /usr/local/bin/cosign
+OWNER=alice
+VERSION=1.1.0
+umask 022
+mkdir -p /opt/tap-deploy/config && cd /opt/tap-deploy
+install -d -m 700 state
+for f in compose.yml helper.toml.example web.toml.example; do curl -fLO "https://raw.githubusercontent.com/$OWNER/tap-deploy/v$VERSION/deploy/$f"; done
+install -m 600 helper.toml.example helper.toml
+install -m 644 web.toml.example config/web.toml
+install -o 8010 -g 8010 -m 400 /dev/null config/client.secret
+sed -i "s|/OWNER/|/$OWNER/|" compose.yml
 ```
-It must print `cosign-linux-amd64: OK`. This checksum is for x86-64 and is compared in this repo's CI with the binary that Sigstore's own installer verifies.
+- `helper.toml`: your apps
+- `config/web.toml`: the address of this page and of Authelia
 
-## 2. Helper
-The web page runs as UID 8010, and the helper answers that UID. Make sure nobody else on the server has it; this must print nothing:
+The web page runs as UID 8010, and the helper answers only that UID and root. Make sure nobody else on the server has it; this must print nothing:
 ```bash
 getent passwd 8010; getent group 8010
 ```
-From a checkout of the release you want:
-```bash
-install -m 755 helper/tap_deploy_helper.py /usr/local/sbin/tap_deploy_helper.py
-install -m 644 deploy/tap-deploy-helper.service /etc/systemd/system/
-install -m 644 deploy/tap-deploy.tmpfiles.conf /etc/tmpfiles.d/tap-deploy.conf
-install -d -m 700 /etc/tap-deploy
-install -m 600 deploy/helper.toml.example /etc/tap-deploy/helper.toml
-systemd-tmpfiles --create /etc/tmpfiles.d/tap-deploy.conf
-nano /etc/tap-deploy/helper.toml
-```
-List your apps, then check:
-```bash
-python3 -I /usr/local/sbin/tap_deploy_helper.py /etc/tap-deploy/helper.toml --check
-```
-Every app should say `ok`. `not owned by root` means someone other than root could edit that app's compose file and so take over the server: `chown root:root` and `chmod go-w` the file and its folder.
 
-An app on a tag like `latest` shows no version. Look it up and set `starting_version`, otherwise its updates stay off: tap-deploy can't rule out that the "new" version is an older one.
-
-If your compose files are not under `/opt`, adjust `ReadWritePaths` in the service.
-
+## 2. Check the signatures
+This checks that this repo's release workflow signed exactly this version, and writes the digests of both images into the compose file. cosign itself is pinned by its digest:
 ```bash
-systemctl daemon-reload
-systemctl enable --now tap-deploy-helper
-systemctl status tap-deploy-helper --no-pager
+for i in tap-deploy tap-deploy-helper; do
+  d=$(docker run --rm ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d verify "ghcr.io/$OWNER/$i:$VERSION" --certificate-identity "https://github.com/$OWNER/tap-deploy/.github/workflows/release.yml@refs/tags/v$VERSION" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository "$OWNER/tap-deploy" --certificate-github-workflow-trigger push | grep -o 'sha256:[0-9a-f]\{64\}' | sort -u)
+  if [ ${#d} = 71 ]; then sed -i "s|/$i@sha256:[A-Za-z0-9_]*|/$i@$d|" compose.yml && echo "$i: ok, $d"; else echo "$i: NOT VERIFIED, stop here"; fi
+done
 ```
-The helper starts and stops together with Docker.
+Both lines must say `ok`.
 
 ## 3. Authelia
 Create a client secret:
 ```bash
 docker run --rm docker.io/authelia/authelia:4.39 authelia crypto hash generate pbkdf2 --variant sha512 --random --random.length 72 --random.charset rfc3986
 ```
-The digest goes into Authelia, the random password into step 4. In `configuration.yml` under `identity_providers: oidc:`
+The digest goes into Authelia, the random password into `/opt/tap-deploy/config/client.secret`. In `configuration.yml` under `identity_providers: oidc:`
 ```yaml
     authorization_policies:
       admins:
@@ -74,24 +66,24 @@ The digest goes into Authelia, the random password into step 4. In `configuratio
 ```
 Add to existing `authorization_policies` and `clients` blocks instead of repeating them. Restart Authelia.
 
-## 4. Web page
+## 4. Start
+List your apps in `helper.toml`, then check it:
 ```bash
-install -d /opt/tap-deploy/config
-install -m 644 deploy/compose.yml /opt/tap-deploy/compose.yml
-install -m 644 deploy/web.toml.example /opt/tap-deploy/config/web.toml
-install -o 8010 -g 8010 -m 400 /dev/null /opt/tap-deploy/config/client.secret
-nano /opt/tap-deploy/config/client.secret
-nano /opt/tap-deploy/config/web.toml
+nano helper.toml
+docker compose run --rm helper python3 -I /usr/local/sbin/tap_deploy_helper.py /opt/tap-deploy/helper.toml --check
 ```
-Check the signature of the web image before it runs. Put the version you install in both places:
+Every app should say `ok`. `not owned by root` means someone other than root could edit that app's compose file and so take over the server: `chown root:root` and `chmod go-w` the file and its folder.
+
+An app on a tag like `latest` may show no version. Look it up and set `starting_version`, otherwise its updates stay off: tap-deploy can't rule out that the "new" version is an older one.
+
 ```bash
-cosign verify ghcr.io/OWNER/tap-deploy:1.0.0 --certificate-identity https://github.com/OWNER/tap-deploy/.github/workflows/release.yml@refs/tags/v1.0.0 --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository OWNER/tap-deploy --certificate-github-workflow-trigger push | grep -o 'sha256:[0-9a-f]*' | sort -u
+nano config/web.toml
+nano config/client.secret
+docker compose up -d
+docker compose ps
 ```
-It prints one digest. Put it into the `image:` line of the compose file, then start:
-```bash
-nano /opt/tap-deploy/compose.yml
-cd /opt/tap-deploy && docker compose up -d
-```
+- **Apps outside `/opt`:** add their folder to the helper's `volumes`, with the same path on both sides. Every folder above it must belong to root and be writable only by root. The helper can't see those folders from its container, so check them yourself with `namei -l /path/to/app`. Home folders are not suitable: whoever owns one can swap the app inside it.
+- **Encrypted disk:** if `/opt` is unlocked by hand after a reboot, neither container starts before that. Run `docker compose -f /opt/tap-deploy/compose.yml up -d` after unlocking.
 
 ## 5. nginx
 `/etc/nginx/sites-available/updates.example.org`:
@@ -119,7 +111,7 @@ tap-deploy sends its own security headers, except `Strict-Transport-Security`. I
 1. Log in as an admin with the second factor: the app list appears.
 2. Log in as someone outside the admin group: refused.
 3. Wait 10 minutes, tap Restart: Authelia asks for the password again and then for Accept. Authelia 4.39 does not repeat the second factor here; it is required when its own session starts. Keep that session short (`session: expiration` and `inactivity`) if you want the second factor more often.
-4. Restart a harmless app and look at `journalctl -u tap-deploy-helper`: the action and the user are logged.
+4. Restart a harmless app and look at `docker logs tap-deploy-helper`: the action and the user are logged.
 
 "Login refused" for an admin: `docker logs tap-deploy` gives the reason. `made without a second factor` means Authelia didn't report `mfa` in the login.
 
@@ -128,5 +120,10 @@ Someone you remove from the admin group stays logged in until their session ends
 ## After a crash or power cut
 If an update was cut off, the helper repairs it when it starts: it starts the new version and keeps it if it runs well, otherwise the old one comes back with its data from before the update. The data that this replaces is kept first, and the page names the folder. The page shows what it did. If that fails too, the app's page says so and "Go back" tries again.
 
+A restart of Docker or of the server also stops the helper. An update that is running at that moment is repaired the same way at the next start.
+
 ## Updating tap-deploy itself
-The web page can be listed as an app like any other (`workflow = "OWNER/tap-deploy/.github/workflows/release.yml"`, and `starting_version` for the first time). It disconnects for a moment while it replaces itself. The helper is only ever updated by hand, by repeating the first command of step 2 and `systemctl restart tap-deploy-helper`.
+- **Helper:** only on the server, never from the page. Set `OWNER` and `VERSION`, repeat step 2 in `/opt/tap-deploy`, then `docker compose up -d helper`. A running update is finished first.
+- **Web page:** the same way, or list it as an app like any other, with the service `tap-deploy` and the workflow `OWNER/tap-deploy/.github/workflows/release.yml`. It disconnects for a moment while it replaces itself. From the first update on, `compose.override.yml` sets its version.
+
+Read the release notes first: they say if both need to be updated together.

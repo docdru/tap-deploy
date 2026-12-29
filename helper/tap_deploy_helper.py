@@ -60,6 +60,8 @@ CHANGES_PER_HOUR = {"restart": 10, "update": 5, "rollback": 3}
 PULLS_IN_FILES = re.compile(
     r"""^[^#\n]*?(?<![\w./-])(include|extends)["']?\s*:(?=[\s\[{]|$)""", re.M)
 ENV_MOVES_FILES = re.compile(r"^\s*(export\s+)?COMPOSE_(FILE|PATH_SEPARATOR|ENV_FILES)\b", re.M)
+READERS = 3                 # requests that may start Docker commands at the same time
+READER_WAIT = 30            # seconds
 CHECK_CACHE = 60
 RECOGNISE = 15              # newest versions of a watched image that are known by digest
 CHECK_EVERY = 24 * 3600    # look for new versions by itself
@@ -398,6 +400,7 @@ class Helper:
     def __init__(self, config):
         self.cfg = config
         self.lock = threading.Lock()      # one change at a time, over all apps
+        self.readers = threading.BoundedSemaphore(READERS)
         self.jobs, self.latest, self.failed, self.recent = {}, {}, {}, {}
         self.check_locks = {n: threading.Lock() for n in config.apps}
         for p in [*reversed(config.state_dir.parents), config.state_dir]:
@@ -493,6 +496,9 @@ class Helper:
             labels = c["Config"].get("Labels") or {}
             if labels.get("com.docker.compose.oneoff") == "True":
                 continue
+            if labels.get("tap-deploy.role") == "helper":
+                raise Refused("this is the tap-deploy helper, which can't change itself. "
+                              "Update it on the server.")
             svc = labels.get("com.docker.compose.service")
             # An interrupted `up` can leave a second container behind that never ran.
             if svc not in found or c["State"]["Status"] == "running":
@@ -713,7 +719,7 @@ class Helper:
                 job.state = "failed"
             except Exception:  # noqa: BLE001
                 LOG.exception("job crashed")
-                job.step("internal error, see journalctl -u tap-deploy-helper")
+                job.step("internal error, see the helper's log")
                 job.state = "failed"
             finally:
                 job.finished = time.time()
@@ -734,6 +740,7 @@ class Helper:
         app = self.app(req)
         if app.updatable and self.load(app).get("pending"):
             raise Refused("the last change was interrupted; go back first")
+        self.containers(app)            # refuses the helper itself
         job = Job("restart", self.user(req))
 
         def work():
@@ -1079,7 +1086,8 @@ class Helper:
             except Exception as e:  # noqa: BLE001
                 LOG.exception("recovery of %s failed", app.name)
                 self.jobs[app.name] = job
-                job.step(str(e) if isinstance(e, Refused) else "internal error, see the journal")
+                job.step(str(e) if isinstance(e, Refused)
+                         else "internal error, see the helper's log")
                 job.state = "failed"
             finally:
                 job.finished = time.time()
@@ -1105,12 +1113,21 @@ class Helper:
         if not op:
             return {"ok": False, "error": "unknown operation"}
         try:
-            return {"ok": True} | op(self, req)
+            if req["op"] == "check":        # asks the registry, starts no processes
+                return {"ok": True} | op(self, req)
+            # Many requests at once must not take the processes and memory that a running
+            # change needs. The change itself runs in its own thread and never waits here.
+            if not self.readers.acquire(timeout=READER_WAIT):
+                raise Refused("too many requests at the moment")
+            try:
+                return {"ok": True} | op(self, req)
+            finally:
+                self.readers.release()
         except Refused as e:
             return {"ok": False, "error": str(e)}
         except Exception:  # noqa: BLE001
             LOG.exception("request failed")
-            return {"ok": False, "error": "internal error, see journalctl -u tap-deploy-helper"}
+            return {"ok": False, "error": "internal error, see the helper's log"}
 
 
 class Handler(socketserver.StreamRequestHandler):
@@ -1147,6 +1164,10 @@ class Server(socketserver.ThreadingUnixStreamServer):
             if not stat.S_ISSOCK(os.lstat(path).st_mode):
                 raise Refused(f"{path} exists and is not a socket")
             os.unlink(path)
+        folder = Path(path).parent
+        if folder == Path("/run/tap-deploy"):       # a new volume belongs to root alone
+            os.chown(folder, 0, helper.cfg.web_uid)
+            os.chmod(folder, 0o750)         # noqa: S103
         old = os.umask(0o177)
         try:
             super().__init__(path, Handler)

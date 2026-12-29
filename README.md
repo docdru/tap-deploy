@@ -4,8 +4,8 @@ A small page for your phone to update, restart and read the logs of your own Doc
 
 ```
 phone ── https ── reverse proxy ── web page ── Unix socket ── helper ── docker, cosign
-                                   (container, no root,       (root, on the host,
-                                    no Docker access)          fixed list of actions)
+                                   (container, no root,       (container, controls
+                                    no Docker access)          Docker, fixed actions)
 ```
 
 ## What it does
@@ -26,7 +26,7 @@ phone ── https ── reverse proxy ── web page ── Unix socket ─�
 | Image registry | Hide a new release, so that you stay on the old one | Install a changed or older image |
 | An app's container | Nothing through tap-deploy: links planted in its data folder are refused | Reach the helper |
 | Your GitHub account | Publish a signed release, which you would then have to install yourself | Install it without the page |
-| The helper | Everything: it is root | |
+| The helper | Everything: with Docker it is as powerful as root | |
 
 Logs can contain private data. List only apps whose logs you want on your phone. The helper never updates itself.
 

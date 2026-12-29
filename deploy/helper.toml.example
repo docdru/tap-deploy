@@ -1,7 +1,7 @@
 [helper]
 web_uid = 8010
 state_dir = "/opt/tap-deploy/state"        # database copies go here: keep it on the encrypted disk
-# docker_config = "/root/.docker"      # only for private images
+# docker_config = "/opt/tap-deploy/docker"   # only for private images: a folder with config.json
 
 # Everything: updates, restart, logs
 [apps.notes]
