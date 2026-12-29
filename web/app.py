@@ -29,8 +29,9 @@ ACTIONS = ("restart", "update", "rollback")
 NEXT_RE = re.compile(r"/(apps/[a-z0-9-]{1,40}(/confirm/(restart|update|rollback))?)?")
 VERSION_RE = re.compile(r"\d{1,9}\.\d{1,9}\.\d{1,9}")
 NOTES_CACHE, NOTES_MAX = 600, 6000     # seconds; characters per release
-# Control characters, and those that change the reading direction
-UNPRINTABLE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+# Control characters, those that change the reading direction, and halves of characters
+UNPRINTABLE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f"
+                            "\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 SESSION_COOKIE, LOGIN_COOKIE = "__Host-tap-deploy", "__Host-tap-deploy-login"
 
 
@@ -224,7 +225,7 @@ class Notes:
         try:
             found = [(r["tag_name"], str(r.get("body") or "")) for r in self.fetch(repo)]
         except (OSError, ValueError, KeyError, TypeError, AttributeError,
-                http.client.HTTPException):
+                RecursionError, http.client.HTTPException):
             found = None
         with self.lock:
             self.cache[repo] = (time.time(), found)

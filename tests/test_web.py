@@ -242,9 +242,13 @@ def test_long_notes_are_cut(env):
 
 @pytest.mark.parametrize("notes", [
     OSError("down"), TimeoutError(), ValueError("not JSON"), {"message": "Not Found"},
-    [{"body": "x"}], [None], None, 5])
+    [{"body": "x"}], [None], None, 5, RecursionError()])
 def test_update_works_without_notes(env, notes):
     assert "be read right now" in confirm_page(env, notes)
+
+
+def test_notes_with_half_a_character(env):
+    assert "goodtext" in confirm_page(env, [{"tag_name": "v1.1.0", "body": "good\ud800text"}])
 
 
 def test_no_notes_written(env):
