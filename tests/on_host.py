@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-if os.environ.get("CI") != "true" and os.environ.get("THROWAWAY_MACHINE") != "yes":
+if os.environ.get("THROWAWAY_MACHINE") != "yes":
     sys.exit("This changes the system. Only for throwaway machines.")
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE, OLD, PORT = "docker.io/stefanprodan/podinfo", "7.0.0", 18096
