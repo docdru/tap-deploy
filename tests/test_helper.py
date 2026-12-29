@@ -593,7 +593,8 @@ def test_hint_but_no_update(box, monkeypatch, running, below, latest, hint):
 
 @pytest.mark.parametrize("digests,version,hint", [
     (["x@sha256:1.9.0"], "1.9.0", True), (["x@sha256:2.1.0", "y@sha256:1.9.0"], "2.1.0", False),
-    (["x@sha256:old"], "latest", False), (None, "latest", False)])
+    (["x@sha256:old"], "latest", False), (None, "latest", False),
+    ("gone", "latest", False)])
 def test_floating_tag_is_recognised_by_its_digest(box, monkeypatch, digests, version, hint):
     def digest(self, tag):
         if tag == "1.10.0":
@@ -605,7 +606,8 @@ def test_floating_tag_is_recognised_by_its_digest(box, monkeypatch, digests, ver
     running = container("ghcr.io/bob/photos:latest")
     running["web"]["Image"] = "sha256:id"
     helper.containers = lambda a: running
-    helper.run = lambda argv, *a, **k: json.dumps([{"RepoDigests": digests}])
+    helper.run = lambda argv, *a, **k: "" if digests == "gone" else json.dumps(
+        [{"RepoDigests": digests}])
     helper.newest(app)
     st = helper.status_one(app)
     assert (st["version"], st["newer_out"], st["error"]) == (version, hint, None)
@@ -637,12 +639,28 @@ def test_daily_check_goes_on_after_an_error(box, monkeypatch):
     helper.newest = newest
 
     def sleep(seconds):
-        assert seconds >= 3600
+        assert seconds == h.CHECK_RETRY
         raise Crash
     monkeypatch.setattr(h.time, "sleep", sleep)
     with pytest.raises(Crash):
         helper.check_daily()
     assert seen == [True] * 3
+
+
+def test_failed_check_is_not_repeated_at_once(box, monkeypatch):
+    helper, app = watching(box)
+    asked = []
+
+    def tags(self):
+        asked.append(1)
+        raise OSError("down")
+    monkeypatch.setattr(h.Registry, "tags", tags)
+    for _ in range(5):
+        assert "down" in helper.handle({"op": "check", "app": "notes"})["error"]
+    assert len(asked) == 1
+    monkeypatch.setattr(h, "CHECK_CACHE", 0)
+    helper.handle({"op": "check", "app": "notes"})
+    assert len(asked) == 2
 
 
 def test_named_compose_files(box):

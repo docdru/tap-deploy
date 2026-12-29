@@ -63,6 +63,7 @@ ENV_MOVES_FILES = re.compile(r"^\s*(export\s+)?COMPOSE_(FILE|PATH_SEPARATOR|ENV_
 CHECK_CACHE = 60
 RECOGNISE = 15              # newest versions of a watched image that are known by digest
 CHECK_EVERY = 24 * 3600    # look for new versions by itself
+CHECK_RETRY = 3600         # after a failure
 FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -397,7 +398,7 @@ class Helper:
     def __init__(self, config):
         self.cfg = config
         self.lock = threading.Lock()      # one change at a time, over all apps
-        self.jobs, self.latest, self.recent = {}, {}, {}
+        self.jobs, self.latest, self.failed, self.recent = {}, {}, {}, {}
         self.check_locks = {n: threading.Lock() for n in config.apps}
         for p in [*reversed(config.state_dir.parents), config.state_dir]:
             if not p.exists():          # chmod, since a default ACL can override the mode
@@ -428,7 +429,7 @@ class Helper:
             if argv[1] == "compose" and not self.config_ok(cwd, files):
                 # Compose quotes the bad line, which may hold a password.
                 raise Refused(f"Compose can't read the files in {cwd}. For the reason, run "
-                              "there as root: docker compose config -q")
+                              "there as root: " + " ".join(["docker compose", *files, "config -q"]))
             LOG.error("%s failed (%s): %s", argv, p.returncode, err)
             raise Refused(f"{Path(argv[0]).name} {argv[1]} failed: {err}")
         return out.decode(errors="replace")
@@ -534,9 +535,10 @@ class Helper:
                     return version
             known = self.latest.get(app.name, {}).get("digests")
             if known:
-                image = json.loads(self.run([self.cfg.docker, "image", "inspect", c["Image"]], 30))
-                found = [known[d] for d in (r.rpartition("@")[2] for r in
-                                            image[0].get("RepoDigests") or []) if d in known]
+                # Fails if the image was replaced by a newer one that isn't running yet.
+                out = self.run([self.cfg.docker, "image", "inspect", c["Image"]], 30, check=False)
+                refs = [r for i in json.loads(out or "[]") for r in i.get("RepoDigests") or []]
+                found = [known[d] for d in (r.rpartition("@")[2] for r in refs) if d in known]
                 if found:
                     return max(found, key=parse_version)
             label = (c["Config"].get("Labels") or {}).get("org.opencontainers.image.version")
@@ -608,28 +610,40 @@ class Helper:
         return {"service": service, "text": text}
 
     def newest(self, app, fresh=False):
+        """The answer is kept for a while, also a failure, so that asking often doesn't
+        flood the registry."""
         with self.check_locks[app.name]:
-            hit = self.latest.get(app.name)
+            hit, failed = self.latest.get(app.name), self.failed.get(app.name)
+            if failed and not fresh and time.time() - failed["at"] < CHECK_CACHE:
+                raise Refused(failed["error"])
             if hit and not fresh and time.time() - hit["at"] < CHECK_CACHE:
                 return hit["version"]
-            common = None
-            pre, post = app.image_tag.split("{version}")
-            for image in app.images.values() if app.updatable else [app.watch_image]:
-                try:
-                    tags = Registry(image, self.cfg.docker_config).tags()
-                except (OSError, ValueError) as e:
-                    raise Refused(f"can't read the versions of {image}: {e}") from None
-                vs = {t[len(pre):len(t) - len(post) or None] for t in tags
-                      if t.startswith(pre) and t.endswith(post)}
-                vs = {v for v in vs if parse_version(v)
-                      and (not app.below or parse_version(v) < app.below)}
-                common = vs if common is None else common & vs
-            if not common:
-                raise Refused("the registry has no release version (like 1.2.3) of this app")
-            version = max(common, key=parse_version)
-            self.latest[app.name] = {"version": version, "at": time.time(),
-                                     "digests": self.digests(app, common) if app.watched else {}}
-            return version
+            self.failed.pop(app.name, None)
+            try:
+                return self.ask_registry(app)
+            except Refused as e:
+                self.failed[app.name] = {"error": str(e), "at": time.time()}
+                raise
+
+    def ask_registry(self, app):
+        common = None
+        pre, post = app.image_tag.split("{version}")
+        for image in app.images.values() if app.updatable else [app.watch_image]:
+            try:
+                tags = Registry(image, self.cfg.docker_config).tags()
+            except (OSError, ValueError) as e:
+                raise Refused(f"can't read the versions of {image}: {e}") from None
+            vs = {t[len(pre):len(t) - len(post) or None] for t in tags
+                  if t.startswith(pre) and t.endswith(post)}
+            vs = {v for v in vs if parse_version(v)
+                  and (not app.below or parse_version(v) < app.below)}
+            common = vs if common is None else common & vs
+        if not common:
+            raise Refused("the registry has no release version (like 1.2.3) of this app")
+        version = max(common, key=parse_version)
+        self.latest[app.name] = {"version": version, "at": time.time(),
+                                 "digests": self.digests(app, common) if app.watched else {}}
+        return version
 
     def digests(self, app, versions):
         """Which digest is which version, for the newest ones: a container that runs a tag
@@ -651,16 +665,19 @@ class Helper:
     def check_daily(self):
         """Fill in the newest versions, so that the page shows them without being asked."""
         while True:
+            wait = CHECK_EVERY
             for app in self.cfg.apps.values():
                 if not (app.updatable or app.watched):
                     continue
                 try:
                     self.newest(app, fresh=True)
                 except Refused as e:
+                    wait = CHECK_RETRY
                     LOG.warning("check of %s: %s", app.name, e)
                 except Exception:  # noqa: BLE001
+                    wait = CHECK_RETRY
                     LOG.exception("check of %s failed", app.name)
-            time.sleep(CHECK_EVERY)
+            time.sleep(wait)
 
     # -- changes
 
