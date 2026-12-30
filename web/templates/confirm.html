@@ -3,7 +3,7 @@
 {% block main %}
 {% if action == "update" %}
 <h1>Update {{ a.title }} to {{ a.latest }}?</h1>
-<p>{{ a.version or "An unknown version" }} is running now. The signature is checked first. If the new version doesn't start, the old one comes back by itself.</p>
+<p>{{ a.version or "An unknown version" }} is running now. {% if a.unsigned %}<b>{{ a.latest }} is not signed:</b> nothing proves that the image comes from its maker. {% if a.replaced %}<b>The image was also replaced after its release. Find out why first.</b> {% endif %}{% else %}The signature is checked first. {% endif %}If the new version doesn't start, the old one comes back by itself.</p>
 {% elif action == "rollback" %}
 <h1>Go back to {{ a.title }} {{ a.previous }}?</h1>
 {% if a.interrupted %}<p>This undoes the interrupted change. If a copy of the data was made before it, that copy comes back too.</p>
@@ -28,6 +28,7 @@
 [cut]{% endif %}</pre>
 {% else %}<p>{% if notes is none %}The release notes can't be read right now.{% else %}This update has no release notes.{% endif %}</p>
 {% endfor %}
-<p class="sub">From <a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">GitHub</a>. The notes are not part of the signature check.</p>
+{% if a.repo %}<p class="sub">From <a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">GitHub</a>. The notes are not {% if a.unsigned %}signed either{% else %}part of the signature check{% endif %}.</p>
+{% elif a.notes %}<p><a href="{{ a.notes }}" rel="noreferrer">Release notes</a></p>{% endif %}
 {% endif %}
 {% endblock %}

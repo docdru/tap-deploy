@@ -2,6 +2,7 @@
 import http.server
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -177,6 +178,96 @@ def test_no_old_or_same_version(helper, registry, monkeypatch, version, running)
     with pytest.raises(h.Refused, match="Nothing changed"):
         helper.update(helper.cfg.apps["notes"], version, h.Job("update", "alice"))
     assert not calls
+
+
+DAY = 86400
+
+
+def unsigned(box, extra="wait_days = 3"):
+    f = config(box, f"unsigned = true\n{extra}")
+    f.write_text(re.sub("workflow = .*\n", "", f.read_text()))
+    helper = h.Helper(h.Config(f))
+    return helper, helper.cfg.apps["notes"]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(h.time, "time", lambda: now[0])
+    return now
+
+
+def test_unsigned_waits_and_then_installs_the_image_it_saw(box, registry, monkeypatch, clock):
+    helper, app = unsigned(box)
+    calls, cmds = swap_calls(helper, monkeypatch), []
+    monkeypatch.setattr(helper, "run", lambda argv, *a, **k: cmds.append([*map(str, argv)]) or "")
+    assert helper.newest(app) == "1.10.0"
+    clock[0] += 3 * DAY - 3600
+    helper, app = unsigned(box)                 # a restart keeps the date
+    calls = swap_calls(helper, monkeypatch)
+    monkeypatch.setattr(helper, "run", lambda argv, *a, **k: cmds.append([*map(str, argv)]) or "")
+    with pytest.raises(h.Refused, match="1 hour left. Nothing changed"):
+        helper.update(app, "1.10.0", h.Job("update", "alice"))
+    st = helper.status_one(app)
+    assert not st["update_available"] and st["waits_until"] == clock[0] + 3600 and st["unsigned"]
+    assert not calls and not cmds
+    clock[0] += 3600
+    assert helper.status_one(app)["update_available"]
+    helper.update(app, "1.10.0", h.Job("update", "alice"))
+    assert calls[0]["pins"] == {"web": f"{IMAGE}@{D1}"}
+    assert [c[1:] for c in cmds] == [["pull", "-q", f"{IMAGE}@{D1}"]]      # and no cosign
+
+
+@pytest.mark.parametrize("tags,digests,replaced", [
+    (["1.10.0"], {"1.10.0": D2}, True),                             # the tag was moved
+    (["1.10.0", "1.10.1"], {"1.10.0": D1, "1.10.1": D2}, False)])   # a quick fix came out
+def test_the_wait_starts_again(box, registry, monkeypatch, clock, tags, digests, replaced):
+    helper, app = unsigned(box)
+    calls = swap_calls(helper, monkeypatch)
+    monkeypatch.setattr(helper, "run", lambda *a, **k: pytest.fail("ran a command"))
+    helper.newest(app)
+    clock[0] += 5 * DAY
+    h.Registry.tag_list, h.Registry.digests = tags, digests
+    with pytest.raises(h.Refused, match="72 hours"):
+        helper.update(app, tags[-1], h.Job("update", "alice"))
+    st = helper.status_one(app)
+    assert st["replaced"] == replaced and st["waits_until"] and not calls
+
+
+@pytest.mark.parametrize("damage", ["", "[]", "{}", '{"version": "1.10.0"}', "future"])
+def test_a_damaged_date_starts_the_wait_again(box, registry, clock, damage):
+    helper, app = unsigned(box)
+    helper.newest(app)
+    f = box / "state/apps/notes.seen.json"
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"since": clock[0] + 9 * DAY})
+                 if damage == "future" else damage)
+    helper.newest(app, fresh=True)
+    assert helper.latest["notes"]["ready"] == clock[0] + 3 * DAY
+
+
+@pytest.mark.parametrize("extra", [
+    "wait_days = 0", "wait_days = 31", "wait_days = true", 'wait_days = "3"', 'below = "3"',
+    'notes = "http://example.org"', 'workflow = "alice/notes/.github/workflows/release.yml"'])
+def test_bad_unsigned_config_is_refused(box, extra):
+    f = config(box, "unsigned = true")
+    f.write_text(re.sub("workflow = .*", extra, f.read_text()))
+    with pytest.raises(h.Refused):
+        h.Config(f)
+
+
+@pytest.mark.parametrize("extra", ["wait_days = 3", 'unsigned = "yes"', "unsigned = false"])
+def test_signed_stays_the_default(box, extra):
+    f = config(box, extra)
+    if extra == "unsigned = false":
+        f.write_text(re.sub("workflow = .*", "", f.read_text()))
+    with pytest.raises(h.Refused):
+        h.Config(f)
+
+
+@pytest.mark.parametrize("notes,repo", [
+    ("https://github.com/bob/photos/releases", "bob/photos"), ("https://example.org/news", None)])
+def test_notes_of_an_unsigned_app(box, notes, repo):
+    assert unsigned(box, f'notes = "{notes}"')[1].repo == repo
 
 
 def test_backup_round_trip_and_owner(box, helper):

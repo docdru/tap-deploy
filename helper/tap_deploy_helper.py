@@ -11,6 +11,7 @@ config. Python standard library only.
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -40,6 +41,7 @@ VERSION_RE = re.compile(r"(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 IMAGE_RE = re.compile(
     r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?(/[a-z0-9]+([._-]+[a-z0-9]+)*)+")
+GITHUB_RELEASES_RE = re.compile(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9._-]+)/releases/?")
 WORKFLOW_RE = re.compile(
     r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml")
 TAG_TEMPLATE_RE = re.compile(r"[A-Za-z0-9._-]*\{version\}[A-Za-z0-9._-]*")
@@ -66,6 +68,7 @@ CHECK_CACHE = 60
 RECOGNISE = 15              # newest versions of a watched image that are known by digest
 CHECK_EVERY = 24 * 3600    # look for new versions by itself
 CHECK_RETRY = 3600         # after a failure
+WAIT_DAYS = 3               # before an unsigned version may be installed
 FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -126,7 +129,17 @@ class App:
             isinstance(f, str) and FILE_RE.fullmatch(f) for f in self.files),
             "'files' must list names of compose files in 'dir'")
         need(not (self.files and up), "'files' doesn't work together with 'update'")
-        self.below = None
+        self.below = self.notes = None
+        self.unsigned = False
+
+        def hint(cfg):
+            if "below" in cfg:
+                self.below = parse_version(cfg["below"])
+                need(self.below, "'below' must look like 2.0.0")
+            self.notes = cfg.get("notes")
+            need(self.notes is None or re.fullmatch(r"https://[^\s\"'<>]+", str(self.notes)),
+                 "'notes' must be an https:// address")
+
         if self.watched:
             unknown = set(watch) - {"image", "image_tag", "below", "notes"}
             need(not unknown, f"unknown watch settings {sorted(unknown)}")
@@ -135,20 +148,25 @@ class App:
             self.image_tag = watch.get("image_tag", "{version}")
             need(isinstance(self.image_tag, str) and TAG_TEMPLATE_RE.fullmatch(self.image_tag),
                  "'image_tag' needs exactly one {version}")
-            if "below" in watch:
-                self.below = parse_version(watch["below"])
-                need(self.below, "'below' must look like 2.0.0")
-            self.notes = watch.get("notes")
-            need(self.notes is None or re.fullmatch(r"https://[^\s\"'<>]+", str(self.notes)),
-                 "'notes' must be an https:// address")
+            hint(watch)
         if not self.updatable:
             return
-        unknown = set(up) - {"workflow", "images", "git_tag", "image_tag", "backup",
-                             "health_timeout", "health_url", "starting_version"}
-        need(not unknown, f"unknown update settings {sorted(unknown)}")
-        self.workflow = up.get("workflow", "")
-        need(WORKFLOW_RE.fullmatch(self.workflow),
-             "'workflow' must look like owner/repo/.github/workflows/release.yml")
+        self.unsigned = up.get("unsigned", False)
+        need(isinstance(self.unsigned, bool), "'unsigned' must be true or false")
+        unknown = set(up) - {"unsigned", "images", "git_tag", "image_tag", "backup",
+                             "health_timeout", "health_url", "starting_version"} - (
+            {"wait_days", "below", "notes"} if self.unsigned else {"workflow"})
+        need(not unknown, f"unknown update settings {sorted(unknown)}, with 'unsigned = "
+             f"{str(self.unsigned).lower()}'")
+        if self.unsigned:
+            hint(up)
+            self.wait_days = up.get("wait_days", WAIT_DAYS)
+            need(type(self.wait_days) is int and 1 <= self.wait_days <= 30,
+                 "'wait_days' must be 1 to 30")
+        else:
+            self.workflow = up.get("workflow", "")
+            need(isinstance(self.workflow, str) and WORKFLOW_RE.fullmatch(self.workflow),
+                 "'workflow' must look like owner/repo/.github/workflows/release.yml")
         self.images = up.get("images")
         need(isinstance(self.images, dict) and self.images, "'images' is missing")
         for svc, image in self.images.items():
@@ -180,6 +198,10 @@ class App:
 
     @property
     def repo(self):
+        """Where the release notes are. For a signed app, also the only accepted signer."""
+        if self.unsigned:
+            m = GITHUB_RELEASES_RE.fullmatch(self.notes or "")
+            return m and m[1]
         return "/".join(self.workflow.split("/")[:2])
 
     def identity(self, version):
@@ -226,6 +248,10 @@ def parse_version(text):
     if not isinstance(text, str) or not VERSION_RE.fullmatch(text):
         return None
     return tuple(int(x) for x in text.split("."))
+
+
+def count(n, what):
+    return f"{n} {what}{'' if n == 1 else 's'}"
 
 
 def full_name(image):
@@ -570,7 +596,8 @@ class Helper:
              "repo": app.repo if app.updatable else None, "release_tag": None,
              "update_available": False, "previous": None, "interrupted": False,
              "version_unknown": False, "watched": app.watched, "newer_out": False,
-             "notes": app.notes if app.watched else None}
+             "notes": app.notes, "unsigned": app.unsigned, "waits_until": None,
+             "replaced": False}
         try:
             state = self.load(app)
             cs = self.containers(app)
@@ -594,8 +621,12 @@ class Helper:
                 d["version_unknown"] = parse_version(d["version"]) is None
                 if latest:
                     d["release_tag"] = app.git_tag.replace("{version}", latest["version"])
-                    d["update_available"] = not pending and self.newer(
-                        latest["version"], d["version"], state)
+                    newer = not pending and self.newer(latest["version"], d["version"], state)
+                    d["replaced"] = newer and latest.get("replaced", False)
+                    if newer and latest.get("ready", 0) > time.time():
+                        d["waits_until"] = latest["ready"]
+                    else:
+                        d["update_available"] = newer
         except Refused as e:
             d["error"] = str(e)
         return d
@@ -647,9 +678,40 @@ class Helper:
         if not common:
             raise Refused("the registry has no release version (like 1.2.3) of this app")
         version = max(common, key=parse_version)
-        self.latest[app.name] = {"version": version, "at": time.time(),
-                                 "digests": self.digests(app, common) if app.watched else {}}
+        latest = {"version": version, "at": time.time(),
+                  "digests": self.digests(app, common) if app.watched else {}}
+        if app.unsigned:
+            latest |= self.first_seen(app, version)
+        self.latest[app.name] = latest
         return version
+
+    def first_seen(self, app, version):
+        """Without a signature, time is the only protection: a hacked release is mostly found
+        within days. The wait counts from when this helper first saw exactly these images,
+        since a date from the registry or from GitHub is only what the maker's account says.
+        It starts again if a tag leads to a different image, and with each newer version, so
+        that a quick fix is never skipped in favour of the version that needed it."""
+        tag = app.image_tag.replace("{version}", version)
+        try:
+            digests = {svc: Registry(image, self.cfg.docker_config).digest(tag)
+                       for svc, image in app.images.items()}
+        except (OSError, ValueError) as e:
+            raise Refused(f"can't read the images of {version}: {e}") from None
+        path, now = self.cfg.state_dir / "apps" / f"{app.name}.seen.json", time.time()
+        try:
+            seen = json.loads(path.read_text())
+            same = seen["version"] == version
+            known = same and seen["digests"] == digests and 0 <= now - seen["since"]
+        except (OSError, ValueError, KeyError, TypeError):
+            seen, same, known = {}, False, False
+        if not known:
+            replaced = same and seen["digests"] != digests
+            if replaced:
+                LOG.warning("%s %s now leads to a different image", app.name, version)
+            seen = {"version": version, "digests": digests, "since": now, "replaced": replaced}
+            write_atomic(path, json.dumps(seen, indent=1))
+        return {"images": digests, "replaced": seen["replaced"],
+                "ready": seen["since"] + app.wait_days * 86400}
 
     def digests(self, app, versions):
         """Which digest is which version, for the newest ones: a container that runs a tag
@@ -953,7 +1015,19 @@ class Helper:
                           f"highest {state.get('highest', running)}). Nothing changed.")
 
         pins = {}
-        for svc, image in app.images.items():
+        if app.unsigned:
+            latest = self.latest[app.name]
+            if latest["version"] != version:
+                raise Refused("a newer version came out just now. Nothing changed.")
+            left = latest["ready"] - time.time()
+            if left > 0:
+                raise Refused(f"{version} is not signed, so it has to wait {count(app.wait_days, 'day')} "
+                              f"after it was first seen here. {count(math.ceil(left / 3600), 'hour')} "
+                              "left. Nothing changed.")
+            job.step("Not signed by its maker: taking the image that was first seen "
+                     f"at least {count(app.wait_days, 'day')} ago")
+            pins = {svc: f"{image}@{latest['images'][svc]}" for svc, image in app.images.items()}
+        for svc, image in app.images.items() if not app.unsigned else ():
             tag = app.image_tag.replace("{version}", version)
             digest = Registry(image, self.cfg.docker_config).digest(tag)
             job.step(f"Checking the signature of {svc}")
@@ -981,7 +1055,7 @@ class Helper:
         job.version = target["version"]
         self.check_others(app, self.containers(app))
         for ref in target["pins"].values():
-            if "@" in ref:      # verified when installed; the digest fixes the content
+            if "@" in ref:      # checked when installed; the digest fixes the content
                 job.step("Making sure the image is there")
                 self.run([self.cfg.docker, "pull", "-q", ref], 900)
         cs = self.containers(app)

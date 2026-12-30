@@ -234,7 +234,7 @@ class Notes:
     def between(self, a):
         """The notes of every version after the running one, up to the offered one, newest
         first. None if GitHub gave no answer."""
-        found = self.releases(a["repo"])
+        found = self.releases(a["repo"]) if a["repo"] else None
         if found is None:
             return None
         before, _, after = a["release_tag"].partition(a["latest"])

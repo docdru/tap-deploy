@@ -74,6 +74,8 @@ docker compose run --rm helper python3 -I /usr/local/sbin/tap_deploy_helper.py /
 ```
 Every app should say `ok`. `not owned by root` means someone other than root could edit that app's compose file and so take over the server: `chown root:root` and `chmod go-w` the file and its folder.
 
+Apps whose maker doesn't sign the images can be updated too, if you switch it on for each with `unsigned = true`. Read [what that means](../README.md#apps-without-a-signature) first.
+
 An app on a tag like `latest` may show no version. Look it up and set `starting_version`, otherwise its updates stay off: tap-deploy can't rule out that the "new" version is an older one.
 
 ```bash

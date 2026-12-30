@@ -20,6 +20,21 @@ health_url = "http://127.0.0.1:8081/"  # optional, on top of the container's own
                                        # any answer below 400 is fine, also a redirect
 # starting_version = "1.2.3"           # only if the running image shows no version (":latest")
 
+# Someone else's app that isn't signed, with updates all the same. Nothing proves that the image
+# comes from its maker, so only the newest version is offered, and only after a wait.
+[apps.recipes]
+title = "Recipes"
+dir = "/opt/recipes"
+services = ["recipes"]
+
+[apps.recipes.update]
+unsigned = true                        # instead of workflow
+images = { recipes = "ghcr.io/carol/recipes" }
+backup = ["data/recipes.db"]
+# wait_days = 3                        # 1 to 30, from when the helper first saw this image
+# below = "3.0.0"                      # ignore this version and newer ones
+notes = "https://github.com/carol/recipes/releases"   # an address like this shows the notes, too
+
 # Someone else's app: restart, logs and a hint when a new version is out. You update it by hand.
 [apps.photos]
 title = "Photos"
