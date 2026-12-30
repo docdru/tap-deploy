@@ -7,6 +7,8 @@
 {% elif action == "rollback" %}
 <h1>Go back to {{ a.title }} {{ a.previous }}?</h1>
 {% if a.interrupted %}<p>This undoes the interrupted change. If a copy of the data was made before it, that copy comes back too.</p>
+{% elif a.previous_data %}<p><b>Keep today's data:</b> only the program goes back. {{ a.previous }} may not understand data that {{ a.version }} has changed.</p>
+<p><b>Old data:</b> the database also goes back to {{ a.previous_data|when }}, when {{ a.previous }} last ran. Everything entered since then is gone from the app. A copy of today's data stays on the server.</p>
 {% else %}<p>Only the program goes back. The data stays as it is now, so an older version may not understand data that {{ a.version }} has changed.</p>{% endif %}
 {% else %}
 <h1>Restart {{ a.title }}?</h1>
@@ -16,8 +18,16 @@
 <form method="post" action="{{ url_for('act', name=a.name, action=action) }}">
 <input type="hidden" name="csrf" value="{{ login.csrf }}">
 {% if action == "update" %}<input type="hidden" name="version" value="{{ a.latest }}">{% endif %}
-<button class="main">{{ {"update": "Update", "rollback": "Go back", "restart": "Restart"}[action] }}</button>
+{% if action == "rollback" and not a.interrupted %}<input type="hidden" name="version" value="{{ a.previous }}">{% endif %}
+<button class="main">{% if action == "rollback" and a.previous_data %}Go back, keep today's data{% else %}{{ {"update": "Update", "rollback": "Go back", "restart": "Restart"}[action] }}{% endif %}</button>
 </form>
+{% if action == "rollback" and a.previous_data %}<form method="post" action="{{ url_for('act', name=a.name, action=action) }}">
+<input type="hidden" name="csrf" value="{{ login.csrf }}">
+<input type="hidden" name="version" value="{{ a.previous }}">
+<input type="hidden" name="data" value="{{ a.previous_copy }}">
+<button>Go back with the data from {{ a.previous_data|when }}</button>
+</form>
+{% endif %}
 <a class="button" href="{{ url_for('detail', name=a.name) }}">Cancel</a>
 </div>
 {% if action == "update" %}

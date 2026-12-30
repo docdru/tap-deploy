@@ -180,6 +180,16 @@ images = {{ web = "{IMAGE}" }}
     print("log requests answered:", count)
     assert count > 15
 
+    print("go back with the data from before the update, and forward again")
+    db = APP / "data/app.db"
+    db.write_text("newer")
+    for version, data in ((OLD, "original"), (new, "newer")):
+        copy = status()["previous_copy"]
+        assert copy
+        assert ask(op="rollback", app="demo", version=version, data=copy, user="ci")["ok"]
+        s = finished()
+        assert s["version"] == version and db.read_text() == data, s
+
     print("an unsigned app: refused at first, installed after the wait")
     assert "has to wait" in finished_update("plain", new)["steps"][-1]
     seen = base / "state/apps/plain.seen.json"

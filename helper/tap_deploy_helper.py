@@ -8,6 +8,7 @@ compose option: apps are looked up by name and everything else comes from the
 config. Python standard library only.
 """
 
+import contextlib
 import datetime
 import json
 import logging
@@ -51,10 +52,17 @@ OVERRIDE_FILES = ("compose.override.yml", "compose.override.yaml",
 OVERRIDE = "compose.override.yml"
 OVERRIDE_MARK = "# Written by tap-deploy. Do not edit: the next update replaces this file.\n"
 MAX_REQUEST = 4096
+# SQLite's own files next to a database. A copy without them can be incomplete, and one that
+# stays behind would be applied to the wrong database.
+SUFFIXES = ("", "-wal", "-shm", "-journal")
+SPARE_SPACE = 20 * 10**6     # stays free when the data is copied
 MAX_LOG_BYTES = 512 * 1024
 MAX_LOG_LINES = 1000
 KEEP_UPDATES = 5            # updates whose database copies are kept
 KEEP_ROLLBACKS = 2
+# Going back with old data takes the current data away from the app. No later change may push
+# out that copy, also not on the orders of a page that was taken over. So there is a limit.
+KEEP_REPLACED_DAYS, MAX_REPLACED = 30, 6
 KEEP_UNDONE = 3             # data replaced by an older copy when a change was undone
 CHANGES_PER_HOUR = {"restart": 10, "update": 5, "rollback": 3}
 # Compose files may only be the ones we check. A plain text search is enough: the files
@@ -599,7 +607,8 @@ class Helper:
              "update_available": False, "previous": None, "interrupted": False,
              "version_unknown": False, "watched": app.watched, "newer_out": False,
              "notes": app.notes, "unsigned": app.unsigned, "waits_until": None,
-             "replaced": False}
+             "replaced": False, "previous_data": None,
+             "previous_copy": None}
         try:
             state = self.load(app)
             cs = self.containers(app)
@@ -619,6 +628,8 @@ class Helper:
                 pending = state.get("pending")
                 back_to = pending["old"] if pending else state.get("previous")
                 d["previous"] = (back_to or {}).get("version")
+                if not pending and (data := self.previous_data(app, state)):
+                    d["previous_data"], d["previous_copy"] = data.stat().st_mtime, data.name
                 d["interrupted"] = bool(pending) and not (job and job.state == "running")
                 d["version_unknown"] = parse_version(d["version"]) is None
                 if latest:
@@ -830,8 +841,21 @@ class Helper:
 
     def op_rollback(self, req):
         app = self.app(req, update=True)
+        copy, version = req.get("data"), req.get("version")
+        if (not isinstance(copy, str | None) or not isinstance(version, str | None)
+                or copy is not None and version is None):
+            raise Refused("bad request")
         job = Job("rollback", self.user(req))
-        return self.start(app, job, lambda: self.rollback(app, job))
+        return self.start(app, job, lambda: self.rollback(app, job, copy, version))
+
+    def previous_data(self, app, state):
+        """The copy of the data that was made when the previous version was stopped. The files
+        in it are numbered, so it only fits as long as the config names the same ones."""
+        previous = state.get("previous") or {}
+        if not previous.get("data") or previous.get("files") != app.backup:
+            return None
+        path = Path(previous["data"])
+        return path if path.is_dir() else None
 
     def verify(self, app, image, digest, version):
         argv = [self.cfg.cosign, "verify", f"{image}@{digest}",
@@ -934,8 +958,28 @@ class Helper:
                 return f"health address: {e}"
         return None
 
+    def check_space(self, app, data):
+        """A full disk in the middle would leave the app stopped. In the worst case a change
+        copies the current data, puts other data in its place, and then undoes all that."""
+        now = [0]
+        for rel in app.backup:
+            folder, name = open_dir(app, rel), Path(rel).name
+            try:
+                for suffix in SUFFIXES:
+                    with contextlib.suppress(FileNotFoundError):
+                        now.append(os.stat(name + suffix, dir_fd=folder,
+                                           follow_symlinks=False).st_size)
+            finally:
+                os.close(folder)
+        other = sum(p.stat().st_size for p in data.iterdir()) if data else 0
+        need = 3 * max(sum(now), other) + SPARE_SPACE
+        for place in (app.dir, self.cfg.state_dir):
+            if shutil.disk_usage(place).free < need:
+                raise Refused("not enough free disk space for the copies of the data, "
+                              f"{math.ceil(need / 1e6)} MB are needed. Nothing changed.")
+
     def make_backup(self, app, kind, label):
-        """Copy the databases while the app is stopped, with their write-ahead logs."""
+        """Copy the databases while the app is stopped, with their logs."""
         root = self.cfg.state_dir / "backups" / app.name / kind / label
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         partial = Path(tempfile.mkdtemp(dir=root, prefix=".partial-"))
@@ -945,7 +989,7 @@ class Helper:
                 for i, rel in enumerate(app.backup):
                     folder, name = open_dir(app, rel), Path(rel).name
                     try:
-                        for suffix in ("", "-wal", "-shm"):
+                        for suffix in SUFFIXES:
                             fd = open_plain(folder, name + suffix)
                             if fd is not None:
                                 copy_to(fd, out, f"{i}{suffix}")
@@ -962,10 +1006,21 @@ class Helper:
             shutil.rmtree(partial, ignore_errors=True)
             raise
 
+    def replaced(self, app, old=False):
+        """Copies of data that made room for older data: the recent ones, or the old ones."""
+        limit = time.time() - KEEP_REPLACED_DAYS * 86400
+        found = (self.cfg.state_dir / "backups" / app.name / "replaced").glob("*/[0-9]*")
+        return [p for p in found if (p.stat().st_mtime < limit) == old]
+
     def prune_backups(self, app):
         """Per update (old-to-new) keep the first and the last copy, so that switching back
         and forth can't push out the copy from before the update. Rollbacks are apart."""
         root = self.cfg.state_dir / "backups" / app.name
+        needed = self.previous_data(app, self.load(app))        # for going back with it
+
+        for p in self.replaced(app, old=True):
+            if p != needed:
+                shutil.rmtree(p)
 
         def copies(folder):
             return sorted(p for p in folder.iterdir() if p.name[0] != ".")
@@ -977,13 +1032,15 @@ class Helper:
             for change in (root / kind).iterdir():
                 found = copies(change)
                 for p in found[1:-1]:
-                    shutil.rmtree(p)
+                    if p != needed:
+                        shutil.rmtree(p)
                 if found:
                     changes.append((found[0].name, change))
                 else:
                     shutil.rmtree(change)
             for _, change in sorted(changes)[:-keep]:
-                shutil.rmtree(change)
+                if not needed or needed.parent != change:
+                    shutil.rmtree(change)
 
     def restore_backup(self, app, backup):
         src = os.open(backup, os.O_RDONLY | os.O_DIRECTORY)
@@ -991,7 +1048,7 @@ class Helper:
             for i, rel in enumerate(app.backup):
                 folder, name = open_dir(app, rel), Path(rel).name
                 try:
-                    for suffix in ("", "-wal", "-shm"):
+                    for suffix in SUFFIXES:
                         fd = open_plain(src, f"{i}{suffix}")
                         if fd is not None:
                             copy_to(fd, folder, name + suffix)
@@ -1055,15 +1112,29 @@ class Helper:
         old = {"version": running, "pins": self.running_pins(app, cs)}
         self.swap(app, job, state, old, {"version": version, "pins": pins})
 
-    def rollback(self, app, job):
+    def rollback(self, app, job, copy=None, version=None):
+        """Go back to the previous version, and with copy also to that copy of its data."""
         state = self.load(app)
         if state.get("pending"):
+            if version is not None:     # the page didn't say that this undoes a change
+                raise Refused("the last change was interrupted. Open the app's page again. "
+                              "Nothing changed.")
             job.version = state["pending"]["old"]["version"]
             self.bring_back(app, job, state)
             return
         target = state.get("previous")
         if not target:
             raise Refused("there is no earlier version to go back to")
+        if version is not None and version != target["version"]:    # a page from before
+            raise Refused(f"the earlier version is {target['version']} now. Nothing changed.")
+        data = self.previous_data(app, state) if copy is not None else None
+        if copy is not None and (not data or data.name != copy):
+            raise Refused("that copy of the data is not the one to go back to any more. Open "
+                          "the app's page again. Nothing changed.")
+        if data and len(self.replaced(app)) >= MAX_REPLACED:
+            raise Refused(f"the data was already replaced {MAX_REPLACED} times in the last "
+                          f"{KEEP_REPLACED_DAYS} days. Remove copies you don't need from "
+                          f"backups/{app.name}/replaced on the server. Nothing changed.")
         job.version = target["version"]
         self.check_others(app, self.containers(app))
         for ref in target["pins"].values():
@@ -1072,13 +1143,16 @@ class Helper:
                 self.run([self.cfg.docker, "pull", "-q", ref], 900)
         cs = self.containers(app)
         old = {"version": self.current(app, cs, state), "pins": self.running_pins(app, cs)}
-        self.swap(app, job, state, old, target)
+        self.swap(app, job, state, old, {k: target[k] for k in ("version", "pins")}, data)
 
-    def swap(self, app, job, state, old, new):
+    def swap(self, app, job, state, old, new, data=None):
         """Replace old with new, and bring old back if anything fails. The plan is on disk
-        before each step, so that recover() can finish or undo it after a crash."""
+        before each step, so that recover() can finish or undo it after a crash. With data,
+        that copy replaces the current data, which is copied first like in every change."""
         plan = {"action": job.action, "old": old, "new": new, "phase": "preparing",
-                "backup": None}
+                "backup": None, "files": app.backup}
+        if app.backup:
+            self.check_space(app, data)
         state["pending"] = plan
         self.save(app, state)
         try:
@@ -1086,7 +1160,12 @@ class Helper:
                 job.step("Stopping the app and copying its database")
                 self.compose(app, "stop", *app.services, timeout=180)
                 plan["backup"] = str(self.make_backup(
-                    app, job.action, f"{old['version'] or 'unknown'}-to-{new['version']}"))
+                    app, "replaced" if data else job.action,
+                    f"{old['version'] or 'unknown'}-to-{new['version']}"))
+            if data:
+                self.save(app, state)   # from here on, undoing needs the copy just made
+                job.step(f"Putting back the data from when {new['version']} ran")
+                self.restore_backup(app, data)
             plan["phase"] = "starting"
             self.save(app, state)
             job.step(f"Starting {new['version']}")
@@ -1104,6 +1183,8 @@ class Helper:
     def commit(self, app, job, state):
         plan = state.pop("pending")
         state["current"], state["previous"] = plan["new"], plan["old"]
+        if plan["backup"] and plan.get("files"):    # before 1.2.0 there were no files here
+            state["previous"] = plan["old"] | {"data": plan["backup"], "files": plan["files"]}
         known = [v for v in (state.get("highest"), plan["old"]["version"], plan["new"]["version"])
                  if parse_version(v)]
         state["highest"] = max(known, key=parse_version)
@@ -1115,6 +1196,10 @@ class Helper:
         """Undo a change that is still pending. If this fails too, it stays pending."""
         plan = state["pending"]
         old = plan["old"]
+        if plan["backup"] and plan.get("files", app.backup) != app.backup:
+            raise Refused("the backup list in the helper config changed during an unfinished "
+                          f"change. Set it back to {json.dumps(plan['files'])} and restart the "
+                          "helper; change it after that. No data was touched.")
         plan["phase"], backup = "undoing", plan["backup"]
         self.save(app, state)
         job.step(f"Going back to {old['version']}")
