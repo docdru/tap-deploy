@@ -218,6 +218,24 @@ def confirm_page(env, notes):
     return r.text
 
 
+def test_go_back_asks_what_happens_to_the_data(env):
+    c, idp, helper, _ = env
+    login(c, idp)
+    t = csrf(c)
+    text = c.get("/apps/notes/confirm/rollback", **HOST).text
+    assert "Only the program goes back" in text and 'name="data"' not in text
+    helper.more = {"previous_data": 1767323045.0}
+    text = c.get("/apps/notes/confirm/rollback", **HOST).text
+    assert "Go back, keep today" in text and "Go back with the data from 02.01.2026" in text
+    post(c, "/apps/notes/rollback", csrf=t, version="0.9.0")
+    post(c, "/apps/notes/rollback", csrf=t, version="0.9.0", data="1")
+    assert [(r["version"], r["data"]) for r in helper.changes()] == [
+        ("0.9.0", False), ("0.9.0", True)]
+    helper.more |= {"interrupted": True, "previous_data": None}
+    text = c.get("/apps/notes/confirm/rollback", **HOST).text
+    assert "undoes the interrupted change" in text and 'name="version"' not in text
+
+
 def test_notes_of_all_skipped_versions_as_plain_text(env):
     text = confirm_page(env, [
         {"tag_name": "v1.0.5", "body": "older fix"},

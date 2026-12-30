@@ -463,6 +463,9 @@ def create_app(cfg, helper=None, fetch=fetch_json, releases=fetch_releases):
             req["version"] = request.form.get("version", "")
             if not VERSION_RE.fullmatch(req["version"]):
                 abort(400)
+        if action == "rollback" and "version" in request.form:
+            req["version"] = request.form["version"]
+            req["data"] = request.form.get("data") == "1"
         call(**req)
         return redirect(url_for("detail", name=name), 303)
 
