@@ -197,12 +197,19 @@ def clock(monkeypatch):
     return now
 
 
+def keep_seeing(helper, app, clock, days):
+    for _ in range(days):
+        clock[0] += DAY
+        helper.newest(app, fresh=True)
+
+
 def test_unsigned_waits_and_then_installs_the_image_it_saw(box, registry, monkeypatch, clock):
     helper, app = unsigned(box)
     calls, cmds = swap_calls(helper, monkeypatch), []
     monkeypatch.setattr(helper, "run", lambda argv, *a, **k: cmds.append([*map(str, argv)]) or "")
     assert helper.newest(app) == "1.10.0"
-    clock[0] += 3 * DAY - 3600
+    keep_seeing(helper, app, clock, 2)
+    clock[0] += DAY - 3600
     helper, app = unsigned(box)                 # a restart keeps the date
     calls = swap_calls(helper, monkeypatch)
     monkeypatch.setattr(helper, "run", lambda argv, *a, **k: cmds.append([*map(str, argv)]) or "")
@@ -226,7 +233,7 @@ def test_the_wait_starts_again(box, registry, monkeypatch, clock, tags, digests,
     calls = swap_calls(helper, monkeypatch)
     monkeypatch.setattr(helper, "run", lambda *a, **k: pytest.fail("ran a command"))
     helper.newest(app)
-    clock[0] += 5 * DAY
+    keep_seeing(helper, app, clock, 5)
     h.Registry.tag_list, h.Registry.digests = tags, digests
     with pytest.raises(h.Refused, match="72 hours"):
         helper.update(app, tags[-1], h.Job("update", "alice"))
@@ -234,12 +241,66 @@ def test_the_wait_starts_again(box, registry, monkeypatch, clock, tags, digests,
     assert st["replaced"] == replaced and st["waits_until"] and not calls
 
 
-@pytest.mark.parametrize("damage", ["", "[]", "{}", '{"version": "1.10.0"}', "future"])
+@pytest.mark.parametrize("hidden", [[], ["1.9.0"], OSError("down")])
+def test_a_version_that_was_hidden_waits_again(box, registry, monkeypatch, clock, hidden):
+    helper, app = unsigned(box)
+    helper.newest(app)
+    h.Registry.digests = {"1.10.0": D1, "1.9.0": D2}
+    everything, start = h.Registry.tag_list, clock[0]
+
+    def tags(self):
+        if isinstance(hidden, Exception):
+            raise hidden
+        return hidden
+    with monkeypatch.context() as m:
+        m.setattr(h.Registry, "tags", tags)
+        for _ in range(3):
+            clock[0] += DAY
+            helper.handle({"op": "check", "app": "notes"})
+    assert h.Registry.tag_list == everything
+    helper.newest(app, fresh=True)
+    assert helper.latest["notes"]["ready"] == start + 6 * DAY
+    assert not helper.latest["notes"]["replaced"]
+
+
+def test_a_short_gap_does_not_matter(box, registry, clock):
+    helper, app = unsigned(box)
+    helper.newest(app)
+    start = clock[0]
+    clock[0] += 1.5 * DAY
+    helper.newest(app, fresh=True)
+    assert helper.latest["notes"]["ready"] == start + 3 * DAY
+
+
+def test_a_replaced_image_is_noticed_after_hiding_it(box, registry, clock):
+    helper, app = unsigned(box)
+    helper.newest(app)
+    h.Registry.tag_list, h.Registry.digests = ["1.9.0"], {"1.9.0": D1}
+    helper.newest(app, fresh=True)
+    h.Registry.tag_list, h.Registry.digests = ["1.10.0"], {"1.10.0": D2}
+    for days in (0, 1, 2):                      # and it stays known
+        keep_seeing(helper, app, clock, days)
+        helper.newest(app, fresh=True)
+        assert helper.latest["notes"]["replaced"]
+
+
+def test_a_clock_that_was_wrong_shortens_nothing(box, registry, clock):
+    right, clock[0] = clock[0], 1000.0
+    helper, app = unsigned(box)
+    helper.newest(app)
+    clock[0] = right
+    helper.newest(app, fresh=True)
+    assert helper.latest["notes"]["ready"] == right + 3 * DAY
+
+
+@pytest.mark.parametrize("damage", [
+    '{"history": []}', '{"history": {"1.10.0": 5}}', "",
+    "[]", "{}", '{"version": "1.10.0"}', "future"])
 def test_a_damaged_date_starts_the_wait_again(box, registry, clock, damage):
     helper, app = unsigned(box)
     helper.newest(app)
     f = box / "state/apps/notes.seen.json"
-    f.write_text(json.dumps(json.loads(f.read_text()) | {"since": clock[0] + 9 * DAY})
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"last": clock[0] + 9 * DAY})
                  if damage == "future" else damage)
     helper.newest(app, fresh=True)
     assert helper.latest["notes"]["ready"] == clock[0] + 3 * DAY

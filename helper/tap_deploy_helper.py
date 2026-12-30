@@ -69,6 +69,8 @@ RECOGNISE = 15              # newest versions of a watched image that are known 
 CHECK_EVERY = 24 * 3600    # look for new versions by itself
 CHECK_RETRY = 3600         # after a failure
 WAIT_DAYS = 3               # before an unsigned version may be installed
+SEEN_GAP = 36 * 3600        # longest time between two sightings of it; more than CHECK_EVERY
+SEEN_HISTORY = 50           # versions whose image is remembered, to notice a replaced one
 FILE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*\.ya?ml")
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -690,7 +692,9 @@ class Helper:
         within days. The wait counts from when this helper first saw exactly these images,
         since a date from the registry or from GitHub is only what the maker's account says.
         It starts again if a tag leads to a different image, and with each newer version, so
-        that a quick fix is never skipped in favour of the version that needed it."""
+        that a quick fix is never skipped in favour of the version that needed it. It also starts
+        again after a gap: a version that was hidden meanwhile could not be examined by others,
+        and a clock that was wrong shows up as a gap, too."""
         tag = app.image_tag.replace("{version}", version)
         try:
             digests = {svc: Registry(image, self.cfg.docker_config).digest(tag)
@@ -700,18 +704,23 @@ class Helper:
         path, now = self.cfg.state_dir / "apps" / f"{app.name}.seen.json", time.time()
         try:
             seen = json.loads(path.read_text())
-            same = seen["version"] == version
-            known = same and seen["digests"] == digests and 0 <= now - seen["since"]
-        except (OSError, ValueError, KeyError, TypeError):
-            seen, same, known = {}, False, False
-        if not known:
-            replaced = same and seen["digests"] != digests
-            if replaced:
-                LOG.warning("%s %s now leads to a different image", app.name, version)
-            seen = {"version": version, "digests": digests, "since": now, "replaced": replaced}
-            write_atomic(path, json.dumps(seen, indent=1))
-        return {"images": digests, "replaced": seen["replaced"],
-                "ready": seen["since"] + app.wait_days * 86400}
+            history = {str(v): {"digests": x["digests"], "replaced": bool(x["replaced"])}
+                       for v, x in seen["history"].items()}
+            known = (seen["version"] == version and seen["digests"] == digests
+                     and seen["since"] <= seen["last"] and 0 <= now - seen["last"] <= SEEN_GAP)
+            since = seen["since"] if known else now
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            history, since = {}, now
+        before = history.pop(version, None)
+        replaced = bool(before) and (before["replaced"] or before["digests"] != digests)
+        if before and before["digests"] != digests:
+            LOG.warning("%s %s now leads to a different image", app.name, version)
+        history[version] = {"digests": digests, "replaced": replaced}
+        write_atomic(path, json.dumps({
+            "version": version, "digests": digests, "since": since, "last": now,
+            "history": dict(list(history.items())[-SEEN_HISTORY:])}, indent=1))
+        return {"images": digests, "replaced": replaced,
+                "ready": since + app.wait_days * 86400}
 
     def digests(self, app, versions):
         """Which digest is which version, for the newest ones: a container that runs a tag

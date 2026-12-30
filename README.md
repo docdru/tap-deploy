@@ -23,7 +23,7 @@ phone ── https ── reverse proxy ── web page ── Unix socket ─�
 
 | Break-in at | Can do | Can't do |
 |---|---|---|
-| Web page | Restart listed apps, read their logs, install the newest signed release, go back one version, all a few times per hour | Run commands, choose images, touch other containers or files |
+| Web page | Restart listed apps, read their logs, install the newest signed release, or an unsigned one after its wait and without anyone having looked at it, go back one version, all a few times per hour | Run commands, choose images, touch other containers or files |
 | Image registry | Hide a new release, so that you stay on the old one. For an unsigned app: offer a changed image as a new version | Install a changed or older image of a signed app |
 | The maker of an unsigned app, such as a hacked account | Publish a bad version. If nobody notices before you install it, it runs with that app's data and rights | Skip the wait, or install it without the page |
 | An app's container | Nothing through tap-deploy: links planted in its data folder are refused | Reach the helper |
@@ -36,7 +36,10 @@ Logs can contain private data. List only apps whose logs you want on your phone.
 With `unsigned = true` instead of `workflow`, nothing proves that an image comes from its maker. That is the same trust as `docker compose pull`. The rest stays: the database copy, the health check, going back, and the refusal of older versions. The wait gives others time to notice a hacked release:
 - It counts from when the helper first saw the image, not from a date that the maker's account or the registry could fake. So it also starts when you add the app.
 - It starts again when the tag leads to a different image, and the page then says so.
+- It starts again when the helper couldn't see the version for more than 36 hours, such as while the server or the registry was off.
 - It starts again with each newer version. A version that needed a quick fix is skipped, but so is a security fix for up to 3 days: install an urgent one by hand.
+
+The wait hardly helps against a hacked registry: that could show the bad image to your server only, so that nobody else notices.
 
 Use it only for apps that you would update without looking at the image anyway, and prefer a signature where there is one.
 
