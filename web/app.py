@@ -465,7 +465,8 @@ def create_app(cfg, helper=None, fetch=fetch_json, releases=fetch_releases):
                 abort(400)
         if action == "rollback" and "version" in request.form:
             req["version"] = request.form["version"]
-            req["data"] = request.form.get("data") == "1"
+            if "data" in request.form:          # the copy that the page showed
+                req["data"] = request.form["data"]
         call(**req)
         return redirect(url_for("detail", name=name), 303)
 

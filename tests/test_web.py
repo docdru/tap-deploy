@@ -224,13 +224,14 @@ def test_go_back_asks_what_happens_to_the_data(env):
     t = csrf(c)
     text = c.get("/apps/notes/confirm/rollback", **HOST).text
     assert "Only the program goes back" in text and 'name="data"' not in text
-    helper.more = {"previous_data": 1767323045.0}
+    helper.more = {"previous_data": 1767323045.0, "previous_copy": "20260102-030405-000001"}
     text = c.get("/apps/notes/confirm/rollback", **HOST).text
     assert "Go back, keep today" in text and "Go back with the data from 02.01.2026" in text
+    assert 'name="data" value="20260102-030405-000001"' in text
     post(c, "/apps/notes/rollback", csrf=t, version="0.9.0")
-    post(c, "/apps/notes/rollback", csrf=t, version="0.9.0", data="1")
-    assert [(r["version"], r["data"]) for r in helper.changes()] == [
-        ("0.9.0", False), ("0.9.0", True)]
+    post(c, "/apps/notes/rollback", csrf=t, version="0.9.0", data="20260102-030405-000001")
+    assert [(r["version"], r.get("data")) for r in helper.changes()] == [
+        ("0.9.0", None), ("0.9.0", "20260102-030405-000001")]
     helper.more |= {"interrupted": True, "previous_data": None}
     text = c.get("/apps/notes/confirm/rollback", **HOST).text
     assert "undoes the interrupted change" in text and 'name="version"' not in text

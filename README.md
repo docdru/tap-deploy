@@ -47,7 +47,8 @@ Use it only for apps that you would update without looking at the image anyway, 
 - One host, one admin group, stable versions with three numbers only. The hint can't see whether the maker calls a version a beta, so check the release notes; `below` hides a whole series.
 - Database copies are for SQLite or other plain files. For a database server, leave `backup` out and dump it yourself.
 - Going back with today's data may not work after a database change. Going back with the old data loses what was entered since then, and covers only the files in `backup`, not others such as uploads.
-- The copy from before each of the last five updates is in the state folder (`backups`). Data that you replaced by going back is kept there for 30 days, in `replaced`. After six times in 30 days the helper refuses, until you remove copies there. When a change is undone, the data it replaces is kept there too.
+- The copy from before each of the last five updates is in the state folder (`backups`). Data that you replaced by going back is kept there for 30 days, in `replaced`. Older ones go at the next change. After six times in 30 days the helper refuses, until you remove copies there. [Putting a copy back by hand](docs/install.md#putting-back-data-by-hand).
+- A change needs free disk space of about three times the size of the files in `backup`. The helper checks that before it stops the app. When a change is undone, the data it replaces is kept there too.
 - Compose files with `include` or `extends`, and `COMPOSE_FILE` in `.env`, are refused: the helper checks that only root can change the files it uses. An app without updates can name its compose files with `files`.
 - tap-deploy writes `compose.override.yml` next to your compose file to pin the image. It takes precedence over the image in the compose file.
 

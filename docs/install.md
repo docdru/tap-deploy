@@ -124,6 +124,29 @@ If an update was cut off, the helper repairs it when it starts: it starts the ne
 
 A restart of Docker or of the server also stops the helper. An update that is running at that moment is repaired the same way at the next start.
 
+Don't change the `backup` list of an app while its change is unfinished. The helper then refuses to put data back and says what the list was.
+
+## Putting back data by hand
+The page only offers the copy from when the previous version last ran. All others are in `state/backups/APP`: `update` and `rollback` hold copies from before a change, `replaced` holds data that made room for older data (deleted at the next change after 30 days), and `undone` holds data from changes that were undone. The folder names tell the change and the time.
+
+The files in a copy are numbered in the order of the `backup` list: `0` is the first file, `0-wal`, `0-journal` and `0-shm` belong to it, `1` is the second. To put back the first file, here `data/app.db`, run as root:
+
+```
+cd /opt/APP
+docker compose stop
+mkdir -m 700 /root/APP-before
+mv data/app.db* /root/APP-before/
+cp -p /opt/tap-deploy/state/backups/APP/replaced/CHANGE/TIME/0 data/app.db
+```
+
+If the copy has a `0-wal` or `0-journal`, copy it the same way to `data/app.db-wal` or `data/app.db-journal`: the data is incomplete without it. `0-shm` isn't needed. Then start the app:
+
+```
+docker compose up -d
+```
+
+`cp -p` keeps the owner. Use the version of the app that the data came from, or a newer one.
+
 ## Updating tap-deploy itself
 - **Helper:** only on the server, never from the page. Set `OWNER` and `VERSION`, repeat step 2 in `/opt/tap-deploy`, then `docker compose up -d helper`. A running update is finished first.
 - **Web page:** the same way, or list it as an app like any other, with the service `tap-deploy` and the workflow `OWNER/tap-deploy/.github/workflows/release.yml`. It disconnects for a moment while it replaces itself. From the first update on, `compose.override.yml` sets its version.

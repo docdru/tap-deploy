@@ -184,8 +184,9 @@ images = {{ web = "{IMAGE}" }}
     db = APP / "data/app.db"
     db.write_text("newer")
     for version, data in ((OLD, "original"), (new, "newer")):
-        assert status()["previous_data"]
-        assert ask(op="rollback", app="demo", version=version, data=True, user="ci")["ok"]
+        copy = status()["previous_copy"]
+        assert copy
+        assert ask(op="rollback", app="demo", version=version, data=copy, user="ci")["ok"]
         s = finished()
         assert s["version"] == version and db.read_text() == data, s
 

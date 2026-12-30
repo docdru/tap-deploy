@@ -484,7 +484,9 @@ class Sim:
     def change(self, action, version=None, data=False):
         job = h.Job(action, "alice", version)
         if action == "rollback":
-            self.helper.rollback(self.app, job, data, version)
+            copy = Path(self.state()["previous"]["data"]).name if data is True else data
+            copy = None if data is False else copy
+            self.helper.rollback(self.app, job, copy, version)
         else:
             state = self.helper.load(self.app)
             old = {"version": self.version, "pins": {"web": self.image}}
@@ -657,12 +659,16 @@ def updated(sim):
 
 def test_go_back_with_the_data_and_forward_again(sim):
     updated(sim)
+    journal = Path(f"{sim.db}-journal")
+    journal.write_text("journal 1.1.0")
     sim.change("rollback", "1.0.0", data=True)
     assert sim.version == "1.0.0" and sim.db.read_text() == "data 1.0.0"
     assert not Path(f"{sim.db}-wal").exists()
+    assert not journal.exists()
     sim.change("rollback", "1.1.0", data=True)
     assert sim.version == "1.1.0" and sim.db.read_text() == "data 1.1.0"
     assert Path(f"{sim.db}-wal").read_text() == "wal 1.1.0"
+    assert journal.read_text() == "journal 1.1.0"
 
 
 def test_go_back_keeps_the_data_unless_told_otherwise(sim):
@@ -691,12 +697,70 @@ def test_go_back_with_data_that_does_not_fit_is_refused(sim, change):
     assert sim.version == "1.1.0" and sim.db.read_text() == "data 1.1.0"
 
 
-@pytest.mark.parametrize("more", [{"data": True}, {"data": 1, "version": "1.0.0"},
-                                  {"data": "1", "version": "1.0.0"}])
+@pytest.mark.parametrize("more", [{"data": "x"}, {"data": True, "version": "1.0.0"},
+                                  {"data": ["x"], "version": "1.0.0"}])
 def test_bad_go_back_requests(sim, more):
     updated(sim)
     assert not sim.helper.handle({"op": "rollback", "app": "notes"} | more)["ok"]
     assert not sim.helper.jobs
+
+
+def test_only_the_copy_that_the_page_showed(sim):
+    updated(sim)
+    shown = Path(sim.state()["previous"]["data"]).name
+    sim.change("rollback", "1.0.0")
+    sim.db.write_text("later")
+    sim.change("rollback", "1.1.0")
+    with pytest.raises(h.Refused, match="not the one"):     # same version, newer copy
+        sim.change("rollback", "1.0.0", data=shown)
+    for name in ("", "..", "../../x", shown + "/."):
+        with pytest.raises(h.Refused, match="not the one"):
+            sim.change("rollback", "1.0.0", data=name)
+    assert sim.version == "1.1.0" and sim.db.read_text() == "later"
+
+
+@pytest.mark.parametrize("data", [False, True])
+def test_full_disk_is_noticed_before_the_app_stops(sim, monkeypatch, data):
+    updated(sim)
+    size = sum(p.stat().st_size for p in sim.db.parent.iterdir())
+    free = [3 * size + h.SPARE_SPACE - 1]
+    monkeypatch.setattr(h.shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(0, 0, free[0]))
+    sim.crash = "stop"          # would fail the test
+    for change in (("rollback", "1.0.0", data), ("update", "1.2.0")):
+        with pytest.raises(h.Refused, match="disk space.*Nothing changed"):
+            sim.change(*change)
+    assert sim.on == {"web"} and "pending" not in sim.state()
+    sim.crash = None
+    free[0] += 1
+    sim.change("rollback", "1.0.0", data)
+    assert sim.version == "1.0.0"
+
+
+@pytest.mark.parametrize("data", [False, True])
+def test_backup_list_changed_during_a_change(sim, data):
+    updated(sim)
+    other = sim.db.with_name("other.db")
+    other.write_text("other")
+    sim.crash_at("up", *(("rollback", "1.0.0", True) if data else ("update", "1.2.0")))
+    sim.sick = {"1.0.0", "1.2.0"}
+    before, right = sim.db.read_text(), sim.app.backup
+    sim.app.backup = ["data/other.db", "data/app.db"]
+    sim.helper.recover()
+    job = sim.helper.jobs["notes"]
+    assert job.state == "failed" and '["data/app.db"]' in job.steps[-1]
+    assert other.read_text() == "other" and sim.db.read_text() == before
+    assert "pending" in sim.state()
+    sim.app.backup = right
+    sim.helper.recover()
+    assert sim.version == "1.1.0" and sim.db.read_text() == "data 1.1.0"
+
+
+def test_kept_change_remembers_its_own_backup_list(sim):
+    updated(sim)
+    sim.crash_at("up", "update", "1.2.0")
+    sim.app.backup = ["data/other.db", "data/app.db"]
+    sim.helper.recover()
+    assert sim.version == "1.2.0" and sim.helper.status_one(sim.app)["previous_data"] is None
 
 
 def test_failed_go_back_with_data_brings_the_current_data_back(sim):
