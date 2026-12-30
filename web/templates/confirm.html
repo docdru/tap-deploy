@@ -36,9 +36,9 @@
 <h3>{{ n.version }}</h3>
 <pre class="text">{{ n.text }}{% if n.cut %}
 [cut]{% endif %}</pre>
-{% else %}<p>{% if notes is none %}The release notes can't be read right now.{% else %}This update has no release notes.{% endif %}</p>
+{% else %}<p>{% if not a.repo %}{% if a.notes %}They can only be read on their own page.{% else %}No address for release notes is set for this app.{% endif %}{% elif notes is none %}The release notes can't be read right now.{% else %}This update has no release notes.{% endif %}</p>
 {% endfor %}
-{% if a.repo %}<p class="sub">From <a href="https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}" rel="noreferrer">GitHub</a>. The notes are not {% if a.unsigned %}signed either{% else %}part of the signature check{% endif %}.</p>
+{% if a.repo %}<p class="sub">From <a href="{% if a.unsigned %}{{ a.notes }}{% else %}https://github.com/{{ a.repo }}/releases/tag/{{ a.release_tag }}{% endif %}" rel="noreferrer">GitHub</a>. The notes are not {% if a.unsigned %}signed either{% else %}part of the signature check{% endif %}.</p>
 {% elif a.notes %}<p><a href="{{ a.notes }}" rel="noreferrer">Release notes</a></p>{% endif %}
 {% endif %}
 {% endblock %}

@@ -1060,21 +1060,24 @@ class Helper:
                 raise Refused("a newer version came out just now. Nothing changed.")
             left = latest["ready"] - time.time()
             if left > 0:
+                left = (count(math.ceil(left / 3600), "hour") if left >= 3600
+                        else count(math.ceil(left / 60), "minute"))
                 raise Refused(f"{version} is not signed, so it has to wait "
                               f"{count(app.wait_days, 'day')} after it was first seen here. "
-                              f"{count(math.ceil(left / 3600), 'hour')} left. Nothing changed.")
+                              f"{left} left. Nothing changed.")
             job.step("Not signed by its maker: taking the image that was first seen "
                      f"at least {count(app.wait_days, 'day')} ago")
             pins = {svc: f"{image}@{latest['images'][svc]}" for svc, image in app.images.items()}
-        for svc, image in app.images.items() if not app.unsigned else ():
-            tag = app.image_tag.replace("{version}", version)
-            digest = Registry(image, self.cfg.docker_config).digest(tag)
-            job.step(f"Checking the signature of {svc}")
-            try:
-                self.verify(app, image, digest, version)
-            except Refused as e:
-                raise Refused(f"Signature check failed, nothing changed. {e}") from None
-            pins[svc] = f"{image}@{digest}"
+        else:
+            for svc, image in app.images.items():
+                tag = app.image_tag.replace("{version}", version)
+                digest = Registry(image, self.cfg.docker_config).digest(tag)
+                job.step(f"Checking the signature of {svc}")
+                try:
+                    self.verify(app, image, digest, version)
+                except Refused as e:
+                    raise Refused(f"Signature check failed, nothing changed. {e}") from None
+                pins[svc] = f"{image}@{digest}"
         for ref in pins.values():
             job.step("Downloading the image")
             self.run([self.cfg.docker, "pull", "-q", ref], 900)

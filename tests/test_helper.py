@@ -217,8 +217,11 @@ def test_unsigned_waits_and_then_installs_the_image_it_saw(box, registry, monkey
         helper.update(app, "1.10.0", h.Job("update", "alice"))
     st = helper.status_one(app)
     assert not st["update_available"] and st["waits_until"] == clock[0] + 3600 and st["unsigned"]
+    clock[0] += 3600 - 90
+    with pytest.raises(h.Refused, match="2 minutes left. Nothing changed"):
+        helper.update(app, "1.10.0", h.Job("update", "alice"))
     assert not calls and not cmds
-    clock[0] += 3600
+    clock[0] += 90
     assert helper.status_one(app)["update_available"]
     helper.update(app, "1.10.0", h.Job("update", "alice"))
     assert calls[0]["pins"] == {"web": f"{IMAGE}@{D1}"}

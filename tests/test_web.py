@@ -320,7 +320,15 @@ def test_an_unsigned_app_says_so_and_waits(env):
     text = c.get("/apps/notes/confirm/update", **HOST).text
     assert "is not signed" in text and "signature is checked" not in text
     assert "was also replaced" in text and 'href="https://example.org/notes"' in text
-    assert "github.com" not in text
+    assert "github.com" not in text and "on their own page" in text
+    helper.more["notes"] = None
+    text = c.get("/apps/notes/confirm/update", **HOST).text
+    assert "No address for release notes" in text and "right now" not in text
+    # The maker's tags may look different from ours, so the link goes to the list.
+    helper.more |= {"repo": "alice/notes",
+                    "notes": "https://github.com/alice/notes/releases"}
+    text = c.get("/apps/notes/confirm/update", **HOST).text
+    assert 'href="https://github.com/alice/notes/releases"' in text and "/releases/tag/" not in text
     helper.more |= {"waits_until": 1_800_000_000, "update_available": False}
     assert "1.1.0 is waiting" in c.get("/", **HOST).text
     text = c.get("/apps/notes", **HOST).text
