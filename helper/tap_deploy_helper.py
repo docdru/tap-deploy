@@ -1021,9 +1021,9 @@ class Helper:
                 raise Refused("a newer version came out just now. Nothing changed.")
             left = latest["ready"] - time.time()
             if left > 0:
-                raise Refused(f"{version} is not signed, so it has to wait {count(app.wait_days, 'day')} "
-                              f"after it was first seen here. {count(math.ceil(left / 3600), 'hour')} "
-                              "left. Nothing changed.")
+                raise Refused(f"{version} is not signed, so it has to wait "
+                              f"{count(app.wait_days, 'day')} after it was first seen here. "
+                              f"{count(math.ceil(left / 3600), 'hour')} left. Nothing changed.")
             job.step("Not signed by its maker: taking the image that was first seen "
                      f"at least {count(app.wait_days, 'day')} ago")
             pins = {svc: f"{image}@{latest['images'][svc]}" for svc, image in app.images.items()}
