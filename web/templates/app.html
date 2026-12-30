@@ -18,6 +18,8 @@
 
 {% if a.newer_out %}<p class="note wait"><b>{{ a.latest }} is available.</b> This app is not updated from here: change the version on the server.{% if a.notes %} Read the <a href="{{ a.notes }}" rel="noreferrer">release notes</a> first.{% endif %}</p>{% endif %}
 
+{% if a.waits_until %}<p class="note wait"><b>{{ a.latest }} is out, and can be installed from {{ a.waits_until|when }}.</b> Its maker doesn't sign it, so there is a wait in case the release turns out to be bad.{% if a.replaced %} <b>The image was replaced after its release, so the wait started again. Find out why before you update.</b>{% endif %}{% if a.notes %} Meanwhile, read the <a href="{{ a.notes }}" rel="noreferrer">release notes</a>.{% endif %}</p>{% endif %}
+
 <dl>
 <dt>Running version</dt><dd>{{ a.version or "unknown" }}</dd>
 {% if a.updatable or a.watched %}

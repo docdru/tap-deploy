@@ -292,3 +292,27 @@ def test_hint_for_an_app_that_is_not_updated_from_here(env):
     assert "1.1.0 is available" in text and 'href="https://example.org/notes"' in text
     assert "Check for updates" in text and "confirm/update" not in text
     assert c.get("/apps/notes/confirm/update", **HOST).location == "/apps/notes"
+
+
+def test_an_unsigned_app_says_so_and_waits(env):
+    c, idp, helper, _ = env
+    helper.more = {"unsigned": True, "repo": None, "notes": "https://example.org/notes",
+                   "replaced": True}
+    login(c, idp, fresh=True)
+    text = c.get("/apps/notes/confirm/update", **HOST).text
+    assert "is not signed" in text and "signature is checked" not in text
+    assert "was also replaced" in text and 'href="https://example.org/notes"' in text
+    assert "github.com" not in text and "on their own page" in text
+    helper.more["notes"] = None
+    text = c.get("/apps/notes/confirm/update", **HOST).text
+    assert "No address for release notes" in text and "right now" not in text
+    # The maker's tags may look different from ours, so the link goes to the list.
+    helper.more |= {"repo": "alice/notes",
+                    "notes": "https://github.com/alice/notes/releases"}
+    text = c.get("/apps/notes/confirm/update", **HOST).text
+    assert 'href="https://github.com/alice/notes/releases"' in text and "/releases/tag/" not in text
+    helper.more |= {"waits_until": 1_800_000_000, "update_available": False}
+    assert "1.1.0 is waiting" in c.get("/", **HOST).text
+    text = c.get("/apps/notes", **HOST).text
+    assert "from 15.01.2027" in text and "wait started again" in text
+    assert "confirm/update" not in text

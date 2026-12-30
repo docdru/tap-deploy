@@ -16,7 +16,7 @@ if os.environ.get("THROWAWAY_MACHINE") != "yes":
     sys.exit("This changes the system. Only for throwaway machines.")
 ROOT = Path(__file__).resolve().parent.parent
 IMAGE, OLD, PORT = "docker.io/stefanprodan/podinfo", "7.0.0", 18096
-APP = Path("/opt/demo")
+APP, PLAIN = Path("/opt/demo"), Path("/opt/plain")
 TRUSTED_ROOT = os.environ.get("TAP_DEPLOY_TRUSTED_ROOT")      # below /opt, see e2e.py
 
 
@@ -68,13 +68,18 @@ def ask(**req):
         time.sleep(0.3)
 
 
-def status():
-    return ask(op="status", app="demo")["apps"][0]
+def status(app="demo"):
+    return ask(op="status", app=app)["apps"][0]
 
 
-def finished():
+def finished_update(app, version):
+    assert ask(op="update", app=app, version=version, user="ci")["ok"]
+    return finished(app)["job"]
+
+
+def finished(app="demo"):
     end = time.time() + 180
-    while not (s := status())["job"] or s["job"]["state"] == "running":
+    while not (s := status(app))["job"] or s["job"]["state"] == "running":
         assert time.time() < end, s
         time.sleep(0.5)
     print(json.dumps(s["job"], indent=1))
@@ -100,6 +105,9 @@ def main():
     (APP / "compose.yml").write_text(
         f'services:\n  web:\n    image: {IMAGE}:{OLD}\n    ports: ["127.0.0.1:{PORT}:9898"]\n')
     sh("docker", "compose", "up", "-d", cwd=APP)
+    PLAIN.mkdir()
+    (PLAIN / "compose.yml").write_text(f"services:\n  web:\n    image: {IMAGE}:{OLD}\n")
+    sh("docker", "compose", "up", "-d", cwd=PLAIN)
 
     base = Path("/opt/tap-deploy")
     (base / "state").mkdir(parents=True, mode=0o700)
@@ -130,6 +138,13 @@ git_tag = "{{version}}"
 backup = ["data/app.db"]
 health_timeout = 60
 health_url = "http://127.0.0.1:{PORT}/readyz"
+[apps.plain]
+dir = "{PLAIN}"
+services = ["web"]
+[apps.plain.update]
+unsigned = true
+wait_days = 1
+images = {{ web = "{IMAGE}" }}
 ''')
     sh("docker", "compose", "up", "-d", cwd=base)
 
@@ -164,6 +179,13 @@ health_url = "http://127.0.0.1:{PORT}/readyz"
     count = int(flood.communicate(timeout=120)[0])
     print("log requests answered:", count)
     assert count > 15
+
+    print("an unsigned app: refused at first, installed after the wait")
+    assert "has to wait" in finished_update("plain", new)["steps"][-1]
+    seen = base / "state/apps/plain.seen.json"
+    seen.write_text(json.dumps(json.loads(seen.read_text()) | {"since": time.time() - 86401}))
+    job = finished_update("plain", new)
+    assert job["state"] == "done" and status("plain")["version"] == new, job
 
     print("the page can't reach Docker or the helper's files")
     for path in ("/var/run/docker.sock", "/opt"):
