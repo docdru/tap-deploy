@@ -842,7 +842,8 @@ class Helper:
     def op_rollback(self, req):
         app = self.app(req, update=True)
         copy, version = req.get("data"), req.get("version")
-        if not isinstance(copy, str | None) or copy is not None and not isinstance(version, str):
+        if (not isinstance(copy, str | None) or not isinstance(version, str | None)
+                or copy is not None and version is None):
             raise Refused("bad request")
         job = Job("rollback", self.user(req))
         return self.start(app, job, lambda: self.rollback(app, job, copy, version))

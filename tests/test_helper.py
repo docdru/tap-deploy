@@ -698,10 +698,12 @@ def test_go_back_with_data_that_does_not_fit_is_refused(sim, change):
 
 
 @pytest.mark.parametrize("more", [{"data": "x"}, {"data": True, "version": "1.0.0"},
-                                  {"data": ["x"], "version": "1.0.0"}])
+                                  {"data": ["x"], "version": "1.0.0"},
+                                  {"version": 1}, {"version": ["1.0.0"]}])
 def test_bad_go_back_requests(sim, more):
     updated(sim)
-    assert not sim.helper.handle({"op": "rollback", "app": "notes"} | more)["ok"]
+    answer = sim.helper.handle({"op": "rollback", "app": "notes"} | more)
+    assert answer == {"ok": False, "error": "bad request"}
     assert not sim.helper.jobs
 
 
