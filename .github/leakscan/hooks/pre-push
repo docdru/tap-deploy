@@ -1,0 +1,2 @@
+#!/bin/sh
+exec python3 "$(git rev-parse --show-toplevel)/.github/leakscan/leakscan.py" pre-push "$1"
