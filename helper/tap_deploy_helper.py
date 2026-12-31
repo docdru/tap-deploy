@@ -52,6 +52,10 @@ OVERRIDE_FILES = ("compose.override.yml", "compose.override.yaml",
 OVERRIDE = "compose.override.yml"
 OVERRIDE_MARK = "# Written by tap-deploy. Do not edit: the next update replaces this file.\n"
 MAX_REQUEST = 4096
+# A registry's answers must not fill the helper's memory. Some apps have a tag per commit.
+MAX_ANSWER = 1 << 20
+MAX_TAGS = 50_000
+TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 # SQLite's own files next to a database. A copy without them can be incomplete, and one that
 # stays behind would be applied to the wrong database.
 SUFFIXES = ("", "-wal", "-shm", "-journal")
@@ -232,7 +236,7 @@ class Config:
             raise Refused(f"config: unknown settings {sorted(unknown)}")
         self.socket = h.get("socket", "/run/tap-deploy/helper.sock")
         self.web_uid = h.get("web_uid")
-        if not isinstance(self.web_uid, int) or self.web_uid <= 0:
+        if type(self.web_uid) is not int or self.web_uid <= 0:      # true is an int, too
             raise Refused("config: 'web_uid' must be the web container's (non-root) UID")
         self.state_dir = Path(h.get("state_dir", "/opt/tap-deploy/state"))
         self.cosign = h.get("cosign", "/usr/local/bin/cosign")
@@ -308,6 +312,7 @@ class Registry:
         return d.get("token") or d.get("access_token")
 
     def _get(self, path, method="GET"):
+        """Headers and body, or None and nothing if there is no such thing."""
         for attempt in (1, 2):
             req = urllib.request.Request(f"https://{self.host}{path}", method=method)
             req.add_header("Accept", MANIFEST_TYPES if "/manifests/" in path
@@ -316,7 +321,10 @@ class Registry:
                 req.add_header("Authorization", f"Bearer {self.auth}")
             try:
                 with _opener.open(req, timeout=20) as r:
-                    return r.headers, r.read(8 << 20)
+                    body = r.read(MAX_ANSWER + 1)
+                    if len(body) > MAX_ANSWER:
+                        raise Refused(f"{self.host} sent too much for {self.name}")
+                    return r.headers, body
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 1:
                     self.auth = self._token(e.headers.get("WWW-Authenticate", ""))
@@ -331,7 +339,13 @@ class Registry:
             headers, body = self._get(path)
             if headers is None:
                 raise Refused(f"{self.name} not found on {self.host}")
-            found += json.loads(body).get("tags") or []
+            try:
+                tags = json.loads(body).get("tags") or []
+                found += [t for t in tags if isinstance(t, str) and TAG_RE.fullmatch(t)]
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                raise Refused(f"{self.host} sent an unreadable list for {self.name}") from None
+            if len(found) > MAX_TAGS:
+                break
             m = re.match(r'<([^>]+)>;\s*rel="?next"?', headers.get("Link", ""))
             if not m:
                 return found
@@ -869,10 +883,14 @@ class Helper:
             argv += ["--trusted-root", self.cfg.trusted_root]
         out = self.run(argv, 120)
         try:
-            signed = {s["critical"]["image"]["docker-manifest-digest"] for s in json.loads(out)}
-        except (ValueError, KeyError, TypeError):
+            answer = json.loads(out)
+            signed = {s["critical"]["image"]["docker-manifest-digest"] for s in answer}
+            names = {(s.get("optional") or {}).get("image", image) for s in answer}
+        except (ValueError, KeyError, TypeError, AttributeError):
             raise Refused("cosign gave an unreadable answer") from None
-        if signed != {digest}:
+        # The name in "docker-reference" is no proof: cosign fills in the one that we asked for.
+        # The annotation is part of what was signed, but only if the maker's workflow adds it.
+        if signed != {digest} or names != {image}:
             raise Refused("the signature is for a different image")
 
     def pin(self, app, pins):

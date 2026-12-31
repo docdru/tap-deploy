@@ -6,7 +6,7 @@ Placeholders: `updates.example.org` (this page), `auth.example.org` (Authelia), 
 Everything lives in `/opt/tap-deploy`. Set the owner and the version you install, and keep this shell open for step 2:
 ```bash
 OWNER=alice
-VERSION=1.1.0
+VERSION=1.2.1
 umask 022
 mkdir -p /opt/tap-deploy/config && cd /opt/tap-deploy
 install -d -m 700 state
@@ -25,10 +25,10 @@ getent passwd 8010; getent group 8010
 ```
 
 ## 2. Check the signatures
-This checks that this repo's release workflow signed exactly this version, and writes the digests of both images into the compose file. cosign itself is pinned by its digest:
+This checks that this repo's release workflow signed exactly this version of each image, and writes the digests of both images into the compose file. cosign itself is pinned by its digest:
 ```bash
 for i in tap-deploy tap-deploy-helper; do
-  d=$(docker run --rm ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d verify "ghcr.io/$OWNER/$i:$VERSION" --certificate-identity "https://github.com/$OWNER/tap-deploy/.github/workflows/release.yml@refs/tags/v$VERSION" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository "$OWNER/tap-deploy" --certificate-github-workflow-trigger push | grep -o 'sha256:[0-9a-f]\{64\}' | sort -u)
+  d=$(docker run --rm ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d verify "ghcr.io/$OWNER/$i:$VERSION" -a "image=ghcr.io/$OWNER/$i" --certificate-identity "https://github.com/$OWNER/tap-deploy/.github/workflows/release.yml@refs/tags/v$VERSION" --certificate-oidc-issuer https://token.actions.githubusercontent.com --certificate-github-workflow-repository "$OWNER/tap-deploy" --certificate-github-workflow-trigger push | grep -o 'sha256:[0-9a-f]\{64\}' | sort -u)
   if [ ${#d} = 71 ]; then sed -i "s|/$i@sha256:[A-Za-z0-9_]*|/$i@$d|" compose.yml && echo "$i: ok, $d"; else echo "$i: NOT VERIFIED, stop here"; fi
 done
 ```
@@ -90,6 +90,8 @@ docker compose ps
 ## 5. nginx
 `/etc/nginx/sites-available/updates.example.org`:
 ```nginx
+limit_req_zone $binary_remote_addr zone=tap_deploy_login:1m rate=10r/m;
+
 server {
     listen 80;
     server_name updates.example.org;
@@ -100,6 +102,13 @@ server {
         proxy_set_header Host $host;
         proxy_read_timeout 90s;
     }
+
+    location ~ ^/(login|callback)$ {
+        limit_req zone=tap_deploy_login burst=10 nodelay;
+        limit_req_status 429;
+        proxy_pass http://127.0.0.1:8095;
+        proxy_set_header Host $host;
+    }
 }
 ```
 ```bash
@@ -107,6 +116,8 @@ ln -s /etc/nginx/sites-available/updates.example.org /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 certbot --nginx -d updates.example.org
 ```
+`limit_req` slows down requests that make tap-deploy ask Authelia, since anyone can send those without a login.
+
 tap-deploy sends its own security headers, except `Strict-Transport-Security`. If your site adds the same ones, hide one copy with `proxy_hide_header`.
 
 ## 6. Check

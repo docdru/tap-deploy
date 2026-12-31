@@ -5,7 +5,7 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
   - package-ecosystem: pip
-    directory: /web
+    directories: [/web, /tests]
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
   - package-ecosystem: docker
