@@ -104,7 +104,7 @@ server {
     }
 
     location ~ ^/(login|callback)$ {
-        limit_req zone=tap_deploy_login burst=10 nodelay;
+        limit_req zone=tap_deploy_login burst=5 nodelay;
         limit_req_status 429;
         proxy_pass http://127.0.0.1:8095;
         proxy_set_header Host $host;
