@@ -1,5 +1,6 @@
 """Helper rules that need no Docker. Paths live under /root: only root may own them."""
 import http.server
+import io
 import json
 import os
 import re
@@ -62,6 +63,14 @@ def helper(box):
 def test_bad_config_is_refused(box, over):
     with pytest.raises(h.Refused):
         h.Config(config(box, **over))
+
+
+@pytest.mark.parametrize("uid", ["true", "0", "-1", '"8010"', "8010.0"])
+def test_web_uid_is_a_plain_number(box, uid):
+    f = config(box)
+    f.write_text(f.read_text().replace("web_uid = 8010", f"web_uid = {uid}"))
+    with pytest.raises(h.Refused, match="web_uid"):
+        h.Config(f)
 
 
 def test_config_others_can_write_is_refused(box):
@@ -1084,3 +1093,69 @@ def test_many_requests_leave_room_for_a_running_change(helper, monkeypatch):
     assert max(most) == h.READERS
     assert sum(not a["ok"] for a in answers) == len(asking) - h.READERS
     assert helper.handle({"op": "logs", "app": "notes"})["ok"]
+
+
+def registry_with(monkeypatch, pages):
+    """A registry whose pages of tags are these texts, each with a link to the next one."""
+    reg, asked = h.Registry(IMAGE), []
+
+    class Answer(io.BytesIO):
+        headers = {"Link": '</v2/x/tags/list?n=1000&last=x>; rel="next"'}
+
+    def answer(req, timeout):
+        asked.append(req.full_url)
+        a = Answer(pages[min(len(asked), len(pages)) - 1].encode())
+        if len(asked) == len(pages):
+            a.headers = {}
+        return a
+    monkeypatch.setattr(h._opener, "open", answer)
+    return reg, asked
+
+
+def test_tags_of_all_pages_and_only_real_ones(monkeypatch):
+    reg, asked = registry_with(monkeypatch, [
+        '{"tags": ["1.0.0", 5, null, {}, "a b", "' + "x" * 129 + '"]}', '{"tags": null}',
+        '{"tags": ["1.1.0"]}'])
+    assert reg.tags() == ["1.0.0", "1.1.0"] and len(asked) == 3
+
+
+@pytest.mark.parametrize("page", ["[]", "{", '{"tags": 5}', '"x"', "[" * 200_000,
+                                  '{"tags": ["' + "x" * h.MAX_ANSWER + '"]}'])
+def test_unusable_list_of_tags(monkeypatch, page):
+    with pytest.raises(h.Refused, match="unreadable|too much"):
+        registry_with(monkeypatch, [page])[0].tags()
+
+
+def test_endless_list_of_tags(monkeypatch):
+    page = json.dumps({"tags": [f"1.0.{i}" for i in range(9000)]})
+    reg, asked = registry_with(monkeypatch, [page] * 100)
+    with pytest.raises(h.Refused, match="too many tags"):
+        reg.tags()
+    assert len(asked) == h.MAX_TAGS // 9000 + 1
+
+
+def signature(digest=D1, **more):
+    return {"critical": {"identity": {"docker-reference": IMAGE},
+                         "image": {"docker-manifest-digest": digest}}} | more
+
+
+@pytest.mark.parametrize("answer, ok", [
+    ([signature()], True),
+    ([signature(optional=None)], True),
+    ([signature(optional={"image": IMAGE})], True),
+    ([signature(optional={"image": IMAGE + "-helper"})], False),
+    ([signature(), signature(optional={"image": IMAGE + "-helper"})], False),
+    ([signature(optional={"image": [IMAGE]})], False),
+    ([signature(optional={"image": None})], False),
+    ([signature(optional="x")], False),
+    ([signature(D2)], False),
+    ([], False),
+])
+def test_signature_names_digest_and_image(helper, monkeypatch, answer, ok):
+    monkeypatch.setattr(helper, "run", lambda *a, **k: json.dumps(answer))
+    app = helper.cfg.apps["notes"]
+    if ok:
+        helper.verify(app, IMAGE, D1, "1.2.3")
+    else:
+        with pytest.raises(h.Refused):
+            helper.verify(app, IMAGE, D1, "1.2.3")
